@@ -52,3 +52,90 @@
 - Cache empty results too (not just non-empty) to avoid hammering API
 - basedpyright requires `dict[str, Any]` not `dict` for generic type args
 - ET timezone: UTC-5 (EST) used as conservative default for time window conversion
+
+## [2026-03-02] Task 15: SignalEngine
+- Use explicit weighted class constants (`MOMENTUM_WEIGHT`, `ORDERBOOK_WEIGHT`, `ODDS_WEIGHT`) so strategy tuning is simple via subclass override.
+- Keep each component output clamped to `[-1.0, 1.0]` before weighted sum to guarantee stable combined score bounds.
+- Market-odds edge works cleanly by deriving technical UP probability from momentum/orderbook bias and comparing to implied market UP probability.
+- Plain English reason strings should include all three components plus final score/action for easy console auditability.
+
+## [2026-03-02] Task 14: OrderBook Analysis
+- `OrderBookAnalyzer` computes 6 metrics: imbalance, spread, midpoint, bid_depth, ask_depth, pressure_ratio
+- Imbalance calculated from top 5 levels: `bid_volume_top5 / (bid_volume_top5 + ask_volume_top5)`. Range 0-1. >0.6 = bullish, <0.4 = bearish
+- Spread: `best_ask - best_bid`. Wide spread indicates market uncertainty
+- Bid/Ask depth: sum of top 10 levels for each side
+- Pressure ratio: `bid_depth / ask_depth`. >1.5 = strong buy pressure. Handle division by zero with default 1.0
+- `snapshot_from_clob()` converts py-clob-client OrderBookSummary (with string price/size) to OrderBookSnapshot
+- Console integration: verbose messages like "Order book leans toward UP (66% buying pressure)" when imbalance > 0.6
+- All 6 metrics tested and verified with QA scenario
+
+## [2026-03-02] Task 16: CLI Application
+- Typer app created with Rich markup mode enabled
+- `start` command accepts bot argument and all required flags (--paper, --amount, --verbose, --min-edge)
+- All flags support environment variable overrides (PAPER_MODE, TRADE_AMOUNT, MIN_EDGE)
+- Settings merge: load_settings() from env, then override with CLI flags
+- Banner rendered with Rich Panel showing bot name, mode (PAPER/LIVE), amount, min edge
+- Live mode warning uses input() prompt for confirmation before proceeding
+- `status` command placeholder prints "Coming soon"
+- Bot import wrapped in try-except to handle missing bot modules gracefully
+- Entry point `crypto-bot = "crypto_bots.cli:app"` configured in pyproject.toml
+- All CLI flags display correctly in --help output with proper defaults and env var references
+
+## [2026-03-02] Task 13: IndicatorEngine
+- pandas-ta v0.4.71b0 column naming: `RSI_14`, `EMA_9`, `EMA_21`, `ROC_5`, `BBL_20_2.0_2.0`, `BBM_20_2.0_2.0`, `BBU_20_2.0_2.0`, `VWAP_D`
+- BBands naming includes both std AND ddof in name: `BB{type}_{length}_{std}_{ddof}` (both default 2.0)
+- VWAP requires `pd.DatetimeIndex` — must set `df.index = pd.DatetimeIndex([c.timestamp for c in candles])` before calling `.ta.vwap()`
+- VWAP without DatetimeIndex silently returns the original DataFrame (no error raised, just a warning printed)
+- `import pandas_ta as ta` is needed to register the `.ta` accessor on DataFrames even though `ta` isn't called directly
+- MIN_CANDLES = 21 (longest period indicator: EMA-21)
+- All NaN values mapped to 0.0 in output dict for safe downstream consumption
+
+## Dashboard Implementation (Task 17)
+
+### Key Patterns
+- **Rich Layout**: Use `Layout.split_column()` and `Layout.split_row()` for hierarchical panel arrangement
+- **Panel Composition**: Combine Layout with Panel/Table for flexible dashboard structure
+- **Color Coding**: Use style strings like "green", "red", "cyan", "yellow" for semantic coloring
+- **Time Formatting**: Handle singular/plural forms ("1 second" vs "30 seconds")
+- **Type Hints**: Always use `Dict[str, Any]` instead of bare `dict` for type safety
+
+### Rich Component Usage
+- `Layout`: Main container for arranging panels in grid
+- `Panel`: Wraps content with title and border
+- `Table`: Structured data display with columns
+- `Text`: Colored text fragments with inline styling
+
+### Dashboard Sections
+1. **Market Panel** (3 lines): Market name, time remaining, status
+2. **Price Panel** (3 lines): BTC price with trend arrow and 5-min change
+3. **Signal Panel** (6 lines): Strategy signals with confidence-based coloring
+4. **Position Table**: Open positions with entry/current/PnL columns
+5. **Trade Log**: Last 10 trades with time, side, size, price, fee
+6. **Summary Bar** (3 lines): Total PnL, win rate, trades, balance
+
+### Color Scheme
+- **Green**: Profit, UP trends, high confidence (≥80%)
+- **Red**: Loss, DOWN trends, low confidence (<40%)
+- **Cyan**: Info, neutral, medium-high confidence (60-80%)
+- **Yellow**: Warning, medium confidence (40-60%)
+
+### Time Formatting
+Format: "X minute(s) Y second(s) left"
+- Handle edge cases: 0 seconds, 1 second (singular), 60+ seconds
+- Always include "left" suffix for clarity
+
+### State Dictionary Keys
+Required keys in state dict passed to `render()`:
+- market_name, time_remaining_seconds, market_status
+- btc_price, price_change_5min
+- signals (list of dicts with name, value, confidence)
+- positions (list of Position objects)
+- trades (list of Trade objects)
+- total_pnl, win_rate, trades_today, balance
+
+### Lessons Learned
+- Rich Layout is powerful for complex dashboard layouts
+- Panel titles use markup: `[bold cyan]Title[/bold cyan]`
+- Table styling applies to entire rows via `style=` parameter
+- Empty data should show "—" placeholder, not crash
+- Always validate hasattr() before accessing object attributes

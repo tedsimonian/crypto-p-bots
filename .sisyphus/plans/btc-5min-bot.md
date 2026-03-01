@@ -1001,7 +1001,7 @@ print('PASS')"`
 
 ### Wave 3 — Strategy & UI (5 tasks, all parallel, depends on Wave 2)
 
-- [ ] 13. Technical Indicators Module
+- [x] 13. Technical Indicators Module
 
   **What to do**:
   - Create `src/crypto_bots/analysis/indicators.py` with:
@@ -1081,7 +1081,7 @@ print('PASS' if len(result) >= 5 else 'FAIL')"`
   - Message: `feat(strategy): add analysis engine, CLI, and dashboard`
   - Files: src/crypto_bots/analysis/indicators.py
 
-- [ ] 14. Order Book Analyzer
+- [x] 14. Order Book Analyzer
 
   **What to do**:
   - Create `src/crypto_bots/analysis/orderbook.py` with:
@@ -1139,7 +1139,7 @@ print('PASS')"`
   **Commit**: YES (group with Wave 3)
   - Files: src/crypto_bots/analysis/orderbook.py
 
-- [ ] 15. Multi-Signal Strategy Engine
+- [x] 15. Multi-Signal Strategy Engine
 
   **What to do**:
   - Create `src/crypto_bots/analysis/signals.py` with:
@@ -1217,7 +1217,7 @@ print('PASS' if 'UP' in str(decision.action) else 'Unexpected action')"`
   **Commit**: YES (group with Wave 3)
   - Files: src/crypto_bots/analysis/signals.py
 
-- [ ] 16. CLI Interface
+- [x] 16. CLI Interface
 
   **What to do**:
   - Create `src/crypto_bots/cli.py` with:
@@ -1288,7 +1288,7 @@ print('PASS' if 'UP' in str(decision.action) else 'Unexpected action')"`
   **Commit**: YES (group with Wave 3)
   - Files: src/crypto_bots/cli.py
 
-- [ ] 17. Dashboard Renderer
+- [x] 17. Dashboard Renderer
 
   **What to do**:
   - Create `src/crypto_bots/bots/btc_5min/dashboard.py` with:
