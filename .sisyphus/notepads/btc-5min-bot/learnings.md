@@ -146,3 +146,47 @@ Required keys in state dict passed to `render()`:
 - The loop runs full market lifecycle orchestration: discover current market, wait for start window, fetch orderbook and candles, generate indicators + orderbook metrics + market odds, evaluate strategy, execute trades, update Rich Live dashboard, detect close, resolve paper positions, rotate to next market.
 - Guardrails implemented: no trading when less than 30 seconds remain, market exposure capped by `max_position_per_market`, and failed orders capped at 2 retries before skipping market.
 - In paper mode, synthetic orderbook fallback keeps strategy loop operational without live CLOB dependency while still exercising the full decision/execution path.
+
+## [2026-03-02] Task 20: Polish & Configuration
+
+### Environment Variables (.env.example)
+- Created `.env.example` with all 8 required variables documented:
+  - PRIVATE_KEY, FUNDER_ADDRESS, PAPER_MODE, TRADE_AMOUNT, MIN_EDGE, POLL_INTERVAL, HEARTBEAT_INTERVAL, MAX_POSITION_PER_MARKET
+- Added 5 advanced variables for completeness: CLOB_HOST, GAMMA_HOST, CHAIN_ID, SIGNATURE_TYPE, VERBOSE
+- Each variable has helpful comments explaining purpose, defaults, and whether required for live vs paper mode
+- No actual credentials in .env.example (only placeholders)
+
+### Console Messages Review
+- All console messages verified for plain English (no financial jargon)
+- Color coding consistent across all modules:
+  - info() = cyan ℹ️, success() = green ✅, warning() = yellow ⚠️, error() = red ❌
+  - trade_buy() = bold green 🟢, trade_sell() = bold red 🔴
+  - profit() = green, loss() = red
+- Error messages are actionable with specific guidance:
+  - "No internet connection detected. Please check your network and try again."
+  - "Missing PRIVATE_KEY. Add it to your environment before running live mode."
+  - "Missing FUNDER_ADDRESS. Add your funded wallet/proxy address for live mode."
+
+### CLI Help Text
+- Main help: "Prediction market trading bots" with clear command list
+- Start command help is comprehensive:
+  - BOT argument: "Bot type to start (e.g., 'btc-5min') [required]"
+  - --paper flag: "Enable paper trading mode (no real money)"
+  - --amount flag: "Trade amount in dollars [default: 5.0]"
+  - --verbose flag: "Enable verbose logging"
+  - --min-edge flag: "Minimum edge threshold for trades [default: 0.1]"
+  - All flags show environment variable mappings and defaults
+
+### Internet Connectivity Check
+- Added `_check_internet_connectivity()` method to BTC5MinBot.setup()
+- Attempts connection to Google's DNS server (8.8.8.8:53) with 3-second timeout
+- On success: prints "Internet connection verified" (green)
+- On failure: prints actionable error message and raises RuntimeError to prevent startup
+- Prevents bot from starting without internet access (critical for live trading)
+
+### Key Patterns
+- `.env.example` should be committed to repo; users copy to `.env` and fill in credentials
+- All user-facing messages go through BotConsole methods (never bare print())
+- Error messages should be actionable, not just technical details
+- CLI help text should show environment variable mappings for all configurable options
+- Startup checks (like connectivity) should fail fast with clear error messages

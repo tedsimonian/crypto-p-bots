@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import socket
+import time
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -64,6 +69,10 @@ class BTC5MinBot(BaseBot):
         }
 
     def setup(self) -> None:
+        # Check internet connectivity before proceeding
+        self._check_internet_connectivity()
+        
+        self.market_discovery = MarketDiscovery(self.settings, self.console)
         self.market_discovery = MarketDiscovery(self.settings, self.console)
         if self.settings.paper_mode:
             self.execution_engine = PaperTradingEngine(console=self.console)
@@ -505,3 +514,20 @@ class BTC5MinBot(BaseBot):
         if self.dashboard is None:
             return
         live.update(self.dashboard.render(self._build_dashboard_state()), refresh=True)
+
+    def _check_internet_connectivity(self) -> None:
+        """Check internet connectivity before starting the bot.
+        
+        Attempts to connect to a reliable DNS server (Google's 8.8.8.8).
+        If connection fails, prints an error and exits.
+        """
+        self.console.info("Checking internet connectivity...")
+        try:
+            # Try to connect to Google's DNS server on port 53 (DNS)
+            socket.create_connection(("8.8.8.8", 53), timeout=3)
+            self.console.success("Internet connection verified")
+        except (socket.timeout, socket.error, OSError):
+            self.console.error(
+                "No internet connection detected. Please check your network and try again."
+            )
+            raise RuntimeError("Internet connectivity check failed")

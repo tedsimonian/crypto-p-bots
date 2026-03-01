@@ -1548,7 +1548,7 @@ print('Bot initialized in paper mode OK')"`
   **Commit**: YES (group with Wave 4)
   - Files: src/crypto_bots/cli.py (updated), any fixes across modules
 
-- [ ] 20. Polish: .env.example, Help Text, Error Messages
+- [x] 20. Polish: .env.example, Help Text, Error Messages
 
   **What to do**:
   - Create `.env.example` with all environment variables documented:
