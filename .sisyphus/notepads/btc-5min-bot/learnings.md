@@ -1,0 +1,54 @@
+# Learnings & Conventions
+
+## [2026-03-02] Wave 1 Complete
+- All foundation modules created successfully
+- uv package manager working well (76 packages installed)
+- Rich console integration verified with color-coded output
+- Threading-based architecture confirmed (no asyncio)
+- All models use stdlib dataclasses (no Pydantic)
+- Rate limiter uses sliding window with thread-safe Lock
+- Base classes use template method pattern for bot lifecycle
+
+## [2026-03-02T00:32:32+09:00] Task 10 Trading Module
+- Order wrappers should translate raw SDK errors into plain English `TradingError` messages for bot-facing UX.
+- FOK execution path can be implemented with limit-order signing (`create_order`) and `post_order(..., OrderType.FOK)` for immediate fill-or-reject behavior.
+- SDK timeout edge case (status_code=None) needs duplicate protection by checking `get_orders()` before retrying a failed order submission.
+- Heartbeat should run in a daemon thread with `threading.Event.wait(interval)` for clean stop semantics and consistent 5s cadence.
+
+## [2026-03-02T00:28:49+09:00] Task 8 Auth Integration
+- Implemented Polymarket L1→L2 auth bootstrap with GNOSIS_SAFE-compatible `signature_type` and `funder` on the L2 client only.
+- Credential cache at `~/.crypto-bots/credentials.json` now stores wallet-scoped encrypted payloads keyed by SHA-256(private key hash), and falls back to re-derivation when missing/invalid.
+- Added 401 recovery path: if cached API creds are rejected, derive fresh creds, overwrite cache, and rebuild authenticated client.
+
+## [2026-03-02] Task 11 BinanceFeed Implementation
+- `ThreadedWebsocketManager` from python-binance: call `twm.start()` before `start_kline_socket()`, and `twm.stop()` to clean up. No asyncio needed.
+- Kline WS message structure: `msg['k']` has `o/h/l/c/v/t/x` fields. All numeric values arrive as strings — must `float()` them.
+- `kline['x']` is the closed flag — ONLY append to candle buffer when True. This is the critical gate for indicator accuracy.
+- `kline['t']` is open timestamp in milliseconds — divide by 1000 for `datetime.fromtimestamp()`.
+- Callback (`on_candle_close`) should be invoked OUTSIDE the lock to prevent deadlocks if callback accesses feed methods.
+- `deque(maxlen=100)` auto-evicts oldest entries — no manual cleanup needed.
+- Error messages from WS have `msg['e'] == 'error'` — handle gracefully, don't crash the feed.
+- Console messages: "Connected to Bitcoin price feed" on start, "Bitcoin is at $84,521" on each closed candle.
+
+## [2026-03-02] Task 12: PaperTradingEngine
+- Position model `side` field is "BUY"/"SELL" (order side), NOT "YES"/"NO" (token side)
+- Must track token side separately via dict key `(slug, "YES"|"NO")`
+- Resolution logic must use token side from key, not `position.side`
+- Slippage applied as multiplier: `price * (1 + 0.005)` — cap at 1.0 for binary markets
+- Position averaging: weighted average entry price when adding to existing position
+- `format_usd()` from console module handles negative amounts with "-$X.XX" format
+- Paper trades use `uuid.uuid4().hex[:12]` for unique order IDs with "paper-" prefix
+
+## [2026-03-02] Task 9: MarketDiscovery
+- Gamma API `/events` endpoint returns events with nested `markets` array
+- Event fields: `title`, `slug`, `markets[]`, `active`, `closed`
+- Market fields: `conditionId`, `clobTokenIds` (JSON string array), `orderPriceMinTickSize`, `negRisk`, `question`, `endDate`, `acceptingOrders`
+- `clobTokenIds` is always a JSON-encoded string array, e.g. `["abc123", "def456"]` — first element = yes token, second = no token
+- BTC 5-minute up/down markets are ephemeral — they may not always be active in the API
+- Gamma API does NOT support server-side title filtering — `?title=` param is ignored, must filter client-side
+- `?tag=btc-5min` returns unrelated sports data (tags are unreliable for this use case)
+- `?slug_contains=` is not a supported param — returns all events unfiltered
+- `?neg_risk=true` filter works but BTC 5-min markets use neg_risk=false
+- Cache empty results too (not just non-empty) to avoid hammering API
+- basedpyright requires `dict[str, Any]` not `dict` for generic type args
+- ET timezone: UTC-5 (EST) used as conservative default for time window conversion

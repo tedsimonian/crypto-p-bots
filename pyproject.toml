@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "crypto-p-bots"
+version = "0.1.0"
+description = "Multi-bot Python framework for cryptocurrency trading and analysis"
+requires-python = ">=3.12"
+dependencies = [
+    "py-clob-client",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "python-binance>=1.0.0",
+    "pandas-ta>=0.3.0",
+    "python-dotenv>=1.0.0",
+    "requests>=2.31.0",
+]
+
+[project.scripts]
+crypto-bot = "crypto_bots.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crypto_bots"]

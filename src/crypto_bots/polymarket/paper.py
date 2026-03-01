@@ -1,0 +1,301 @@
+"""Paper trading engine for simulated Polymarket trading."""
+
+import uuid
+from datetime import datetime
+from typing import List, Optional
+
+from crypto_bots.core.console import BotConsole, format_usd
+from crypto_bots.core.models import (
+    BalanceInfo,
+    MarketInfo,
+    OrderResponse,
+    Position,
+    Trade,
+)
+
+# Fixed slippage: 0.5% added to buy price
+_SLIPPAGE_PCT = 0.005
+
+
+class PaperTradingEngine:
+    """Simulates Polymarket trading with a virtual USDC wallet.
+
+    Provides the same interface as OrderManager so bot code can switch
+    between paper and live mode without changes.
+    """
+
+    def __init__(
+        self,
+        initial_balance: float = 1000.0,
+        console: Optional[BotConsole] = None,
+    ) -> None:
+        """Initialize paper trading engine with virtual USDC balance.
+
+        Args:
+            initial_balance: Starting USDC balance for the virtual wallet.
+            console: BotConsole for output. If None, messages are silenced.
+        """
+        self._balance: float = initial_balance
+        self._initial_balance: float = initial_balance
+        self._console: Optional[BotConsole] = console
+
+        # Open positions keyed by (market_slug, side)
+        self._positions: dict[tuple[str, str], Position] = {}
+
+        # All executed trades
+        self._trades: list[Trade] = []
+
+        # Resolved trade PnLs
+        self._resolved_pnls: list[float] = []
+
+    # ------------------------------------------------------------------
+    # Trading interface (matches OrderManager)
+    # ------------------------------------------------------------------
+
+    def buy_up(
+        self,
+        market: MarketInfo,
+        amount: float,
+        current_price: float,
+    ) -> OrderResponse:
+        """Simulate buying UP (YES) shares on a market.
+
+        Args:
+            market: The market to trade on.
+            amount: USDC amount to spend.
+            current_price: Current YES token price (0-1).
+
+        Returns:
+            OrderResponse with simulated order details.
+        """
+        return self._execute_buy(market, amount, current_price, side="YES")
+
+    def buy_down(
+        self,
+        market: MarketInfo,
+        amount: float,
+        current_price: float,
+    ) -> OrderResponse:
+        """Simulate buying DOWN (NO) shares on a market.
+
+        Args:
+            market: The market to trade on.
+            amount: USDC amount to spend.
+            current_price: Current NO token price (0-1).
+
+        Returns:
+            OrderResponse with simulated order details.
+        """
+        return self._execute_buy(market, amount, current_price, side="NO")
+
+    def resolve_market(self, market: MarketInfo, outcome: str) -> float:
+        """Resolve paper positions for a market and return PnL.
+
+        If the outcome matches the position side, each share is worth $1.
+        Otherwise, shares are worth $0.
+
+        Args:
+            market: The market being resolved.
+            outcome: Resolution outcome — "Up" or "Down".
+
+        Returns:
+            Total PnL for this market resolution.
+        """
+        total_pnl = 0.0
+        resolved_keys: list[tuple[str, str]] = []
+
+        # Map outcome to token side: "Up" -> YES wins, "Down" -> NO wins
+        winning_side = "YES" if outcome == "Up" else "NO"
+
+        for key, position in self._positions.items():
+            slug, _side = key
+            if slug != market.slug:
+                continue
+
+            amount_spent = position.size * position.entry_price
+
+            if _side == winning_side:
+                # Winner: each share worth $1
+                payout = position.size * 1.0
+                pnl = payout - amount_spent
+                self._balance += payout
+                if self._console:
+                    self._console.profit(f"[PAPER] Made {format_usd(pnl)} profit!")
+            else:
+                # Loser: shares worth $0
+                pnl = -amount_spent
+                if self._console:
+                    self._console.loss(
+                        f"[PAPER] Lost {format_usd(abs(pnl))} on this trade"
+                    )
+
+            self._resolved_pnls.append(pnl)
+            total_pnl += pnl
+            resolved_keys.append(key)
+
+        # Remove resolved positions
+        for key in resolved_keys:
+            del self._positions[key]
+
+        return total_pnl
+
+    # ------------------------------------------------------------------
+    # Query interface (matches OrderManager)
+    # ------------------------------------------------------------------
+
+    def get_balance(self) -> BalanceInfo:
+        """Return current virtual USDC balance.
+
+        Returns:
+            BalanceInfo with current balance and full allowance.
+        """
+        return BalanceInfo(
+            usdc_balance=self._balance,
+            usdc_allowance=self._balance,
+        )
+
+    def get_positions(self) -> List[Position]:
+        """Return all open paper positions.
+
+        Returns:
+            List of currently held Position objects.
+        """
+        return list(self._positions.values())
+
+    def get_trade_history(self) -> List[Trade]:
+        """Return all paper trades executed so far.
+
+        Returns:
+            List of Trade objects in chronological order.
+        """
+        return list(self._trades)
+
+    def get_total_pnl(self) -> float:
+        """Return total profit/loss across all resolved trades.
+
+        Returns:
+            Sum of all resolved trade PnLs.
+        """
+        return sum(self._resolved_pnls)
+
+    def get_win_rate(self) -> float:
+        """Return win rate as fraction of winning resolved trades.
+
+        Returns:
+            Wins / total resolved trades, or 0.0 if no trades resolved.
+        """
+        if not self._resolved_pnls:
+            return 0.0
+        wins = sum(1 for pnl in self._resolved_pnls if pnl > 0)
+        return wins / len(self._resolved_pnls)
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    def _execute_buy(
+        self,
+        market: MarketInfo,
+        amount: float,
+        current_price: float,
+        side: str,
+    ) -> OrderResponse:
+        """Execute a simulated buy order.
+
+        Applies slippage, deducts from balance, creates position and trade.
+
+        Args:
+            market: The market to trade on.
+            amount: USDC amount to spend.
+            current_price: Current token price before slippage.
+            side: "YES" for UP, "NO" for DOWN.
+
+        Returns:
+            OrderResponse indicating success or rejection.
+        """
+        now = datetime.now()
+        order_id = f"paper-{uuid.uuid4().hex[:12]}"
+
+        # Check balance
+        if amount > self._balance:
+            if self._console:
+                self._console.error(
+                    f"[PAPER] Not enough balance: need {format_usd(amount)}, "
+                    f"have {format_usd(self._balance)}"
+                )
+            return OrderResponse(
+                order_id=order_id,
+                status="REJECTED",
+                error_msg="Insufficient paper balance",
+                timestamp=now,
+            )
+
+        # Apply slippage
+        actual_price = current_price * (1 + _SLIPPAGE_PCT)
+        # Cap at $1.00 (max price for binary market)
+        actual_price = min(actual_price, 1.0)
+
+        # Calculate shares
+        size = amount / actual_price
+
+        # Deduct from balance
+        self._balance -= amount
+
+        # Determine token_id based on side
+        token_id = market.token_id_yes if side == "YES" else market.token_id_no
+
+        # Create position (or add to existing)
+        pos_key = (market.slug, side)
+        if pos_key in self._positions:
+            existing = self._positions[pos_key]
+            # Average in: weighted average entry price
+            total_cost = (existing.size * existing.entry_price) + amount
+            new_size = existing.size + size
+            avg_price = total_cost / new_size
+            self._positions[pos_key] = Position(
+                token_id=token_id,
+                market_slug=market.slug,
+                side="BUY",
+                size=new_size,
+                entry_price=avg_price,
+                current_price=actual_price,
+                unrealized_pnl=(1.0 - avg_price) * new_size,
+            )
+        else:
+            self._positions[pos_key] = Position(
+                token_id=token_id,
+                market_slug=market.slug,
+                side="BUY",
+                size=size,
+                entry_price=actual_price,
+                current_price=actual_price,
+                unrealized_pnl=(1.0 - actual_price) * size,
+            )
+
+        # Record trade
+        self._trades.append(
+            Trade(
+                order_id=order_id,
+                market_slug=market.slug,
+                side="BUY",
+                size=size,
+                price=actual_price,
+                fee=0.0,
+                timestamp=now,
+                is_paper=True,
+            )
+        )
+
+        # Console output
+        direction = "UP" if side == "YES" else "DOWN"
+        if self._console:
+            self._console.trade_buy(
+                f"[PAPER] Bought {size:.0f} shares betting Bitcoin goes "
+                f"{direction} at {format_usd(actual_price)}"
+            )
+
+        return OrderResponse(
+            order_id=order_id,
+            status="FILLED",
+            timestamp=now,
+        )

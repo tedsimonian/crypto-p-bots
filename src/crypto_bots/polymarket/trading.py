@@ -1,0 +1,407 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import importlib
+import threading
+from typing import Any
+
+from crypto_bots.core.console import BotConsole
+from crypto_bots.core.exceptions import TradingError
+from crypto_bots.core.models import BalanceInfo, MarketInfo, OrderResponse, Position
+from crypto_bots.core.rate_limiter import ORDER_LIMITER, RateLimiter
+
+
+BUY = "BUY"
+SELL = "SELL"
+
+
+def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    client_module = importlib.import_module("py_clob_client.client")
+    types_module = importlib.import_module("py_clob_client.clob_types")
+    exceptions_module = importlib.import_module("py_clob_client.exceptions")
+    return (
+        getattr(client_module, "ClobClient"),
+        getattr(types_module, "AssetType"),
+        getattr(types_module, "BalanceAllowanceParams"),
+        getattr(types_module, "OpenOrderParams"),
+        getattr(types_module, "OrderArgs"),
+        getattr(types_module, "OrderType"),
+        getattr(exceptions_module, "PolyApiException"),
+    )
+
+
+(
+    ClobClient,
+    AssetType,
+    BalanceAllowanceParams,
+    OpenOrderParams,
+    OrderArgs,
+    OrderType,
+    PolyApiException,
+) = _load_py_clob_symbols()
+
+
+class OrderManager:
+    def __init__(
+        self, client: Any, console: BotConsole, rate_limiter: RateLimiter
+    ) -> None:
+        self.client = client
+        self.console = console
+        self.rate_limiter = rate_limiter if rate_limiter is not None else ORDER_LIMITER
+
+    def buy_up(self, market: MarketInfo, amount: float) -> OrderResponse:
+        if amount <= 0:
+            raise TradingError("Buy amount must be greater than zero.")
+
+        token_id = market.token_id_yes
+        price = self._calculate_market_price(token_id=token_id, side=BUY, amount=amount)
+        size = amount / price
+
+        response = self._post_fok_order(
+            token_id=token_id,
+            side=BUY,
+            price=price,
+            size=size,
+            market=market,
+        )
+        self.console.trade_buy(
+            f"Bought {size:.4f} YES shares betting Bitcoin goes UP at ${price:.4f} each."
+        )
+        return response
+
+    def buy_down(self, market: MarketInfo, amount: float) -> OrderResponse:
+        if amount <= 0:
+            raise TradingError("Buy amount must be greater than zero.")
+
+        token_id = market.token_id_no
+        price = self._calculate_market_price(token_id=token_id, side=BUY, amount=amount)
+        size = amount / price
+
+        response = self._post_fok_order(
+            token_id=token_id,
+            side=BUY,
+            price=price,
+            size=size,
+            market=market,
+        )
+        self.console.trade_buy(
+            f"Bought {size:.4f} NO shares betting Bitcoin goes DOWN at ${price:.4f} each."
+        )
+        return response
+
+    def sell_position(self, position: Position) -> OrderResponse:
+        if position.size <= 0:
+            raise TradingError("Position size must be greater than zero.")
+
+        price = self._calculate_market_price(
+            token_id=position.token_id,
+            side=SELL,
+            amount=position.size,
+        )
+
+        market_info = MarketInfo(
+            condition_id=position.market_slug,
+            token_id_yes=position.token_id,
+            token_id_no=position.token_id,
+            question=position.market_slug,
+            slug=position.market_slug,
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            tick_size=0.01,
+            neg_risk=False,
+            is_active=True,
+        )
+
+        response = self._post_fok_order(
+            token_id=position.token_id,
+            side=SELL,
+            price=price,
+            size=position.size,
+            market=market_info,
+        )
+        self.console.trade_sell(
+            f"Sold {position.size:.4f} shares from {position.market_slug} at ${price:.4f} each."
+        )
+        return response
+
+    def cancel_all_orders(self) -> None:
+        self._wait_for_rate_limit()
+        try:
+            self.client.cancel_all()
+        except PolyApiException as exc:
+            raise self._translate_api_error(exc, "cancel all open orders") from exc
+
+    def cancel_market_orders(self, market: MarketInfo) -> None:
+        self._wait_for_rate_limit()
+        try:
+            self.client.cancel_market_orders(market=market.condition_id)
+        except PolyApiException as exc:
+            raise self._translate_api_error(
+                exc, "cancel orders for this market"
+            ) from exc
+
+    def get_open_orders(self) -> list[OrderResponse]:
+        self._wait_for_rate_limit()
+        try:
+            raw_orders = self.client.get_orders(OpenOrderParams())
+            return [self._to_order_response(order) for order in raw_orders]
+        except PolyApiException as exc:
+            raise self._translate_api_error(exc, "load open orders") from exc
+
+    def get_balance(self) -> BalanceInfo:
+        self._wait_for_rate_limit()
+        try:
+            raw_balance = self.client.get_balance_allowance(
+                BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            )
+        except PolyApiException as exc:
+            raise self._translate_api_error(
+                exc, "check your available balance"
+            ) from exc
+
+        return BalanceInfo(
+            usdc_balance=self._safe_float(raw_balance.get("balance")),
+            usdc_allowance=self._safe_float(raw_balance.get("allowance")),
+        )
+
+    def get_positions(self, market: MarketInfo) -> list[Position]:
+        positions: list[Position] = []
+        token_ids = [market.token_id_yes, market.token_id_no]
+
+        for token_id in token_ids:
+            self._wait_for_rate_limit()
+            try:
+                raw_balance = self.client.get_balance_allowance(
+                    BalanceAllowanceParams(
+                        asset_type=AssetType.CONDITIONAL,
+                        token_id=token_id,
+                    )
+                )
+            except PolyApiException as exc:
+                raise self._translate_api_error(
+                    exc, "check your open positions"
+                ) from exc
+
+            size = self._safe_float(raw_balance.get("balance"))
+            if size <= 0:
+                continue
+
+            current_price = self._safe_float(
+                self.client.get_price(token_id, SELL).get("price", 0.0)
+            )
+            positions.append(
+                Position(
+                    token_id=token_id,
+                    market_slug=market.slug,
+                    side="BUY",
+                    size=size,
+                    entry_price=current_price,
+                    current_price=current_price,
+                    unrealized_pnl=0.0,
+                )
+            )
+
+        return positions
+
+    def _wait_for_rate_limit(self) -> None:
+        wait_if_needed = getattr(self.rate_limiter, "wait_if_needed", None)
+        if callable(wait_if_needed):
+            wait_if_needed()
+            return
+
+        wait = getattr(self.rate_limiter, "wait", None)
+        if callable(wait):
+            wait()
+            return
+
+        ORDER_LIMITER.wait_if_needed()
+
+    def _calculate_market_price(self, token_id: str, side: str, amount: float) -> float:
+        self._wait_for_rate_limit()
+        try:
+            price = self.client.calculate_market_price(
+                token_id, side, amount, OrderType.FOK
+            )
+        except PolyApiException as exc:
+            raise self._translate_api_error(
+                exc, "calculate a fair execution price"
+            ) from exc
+        except Exception as exc:
+            raise TradingError(
+                f"I could not calculate a safe price for this order: {exc}"
+            ) from exc
+
+        if price <= 0:
+            raise TradingError("The exchange returned an invalid order price.")
+        return float(price)
+
+    def _post_fok_order(
+        self,
+        token_id: str,
+        side: str,
+        price: float,
+        size: float,
+        market: MarketInfo,
+    ) -> OrderResponse:
+        self._wait_for_rate_limit()
+
+        order_args = OrderArgs(token_id=token_id, price=price, size=size, side=side)
+        signed_order = self.client.create_order(
+            order_args,
+            options={"tick_size": market.tick_size, "neg_risk": market.neg_risk},
+        )
+
+        try:
+            raw_response = self.client.post_order(signed_order, OrderType.FOK)
+            return self._to_order_response(raw_response)
+        except PolyApiException as exc:
+            if exc.status_code is None:
+                duplicate = self._find_matching_open_order(token_id, side, size, price)
+                if duplicate is not None:
+                    return self._to_order_response(
+                        duplicate,
+                        fallback_status="PENDING",
+                        fallback_error="The exchange accepted your order before the timeout.",
+                    )
+
+                try:
+                    retry_response = self.client.post_order(signed_order, OrderType.FOK)
+                    return self._to_order_response(retry_response)
+                except PolyApiException as retry_exc:
+                    raise self._translate_api_error(
+                        retry_exc,
+                        "place your order after a temporary network timeout",
+                    ) from retry_exc
+
+            raise self._translate_api_error(exc, "place your order") from exc
+
+    def _find_matching_open_order(
+        self,
+        token_id: str,
+        side: str,
+        size: float,
+        price: float,
+    ) -> dict[str, Any] | None:
+        self._wait_for_rate_limit()
+        try:
+            open_orders = self.client.get_orders(OpenOrderParams(asset_id=token_id))
+        except PolyApiException:
+            return None
+
+        for order in open_orders:
+            order_side = str(order.get("side", "")).upper()
+            if order_side != side:
+                continue
+
+            order_size = self._safe_float(
+                order.get("size", order.get("original_size", order.get("initial_size")))
+            )
+            order_price = self._safe_float(order.get("price"))
+
+            if abs(order_size - size) <= 1e-6 and abs(order_price - price) <= 1e-6:
+                return order
+
+        return None
+
+    def _to_order_response(
+        self,
+        raw_order: dict[str, Any],
+        fallback_status: str = "UNKNOWN",
+        fallback_error: str | None = None,
+    ) -> OrderResponse:
+        order_id = str(
+            raw_order.get("id")
+            or raw_order.get("orderID")
+            or raw_order.get("order_id")
+            or ""
+        )
+        status = str(raw_order.get("status") or fallback_status)
+        error_msg = (
+            raw_order.get("error") or raw_order.get("error_msg") or fallback_error
+        )
+        return OrderResponse(order_id=order_id, status=status, error_msg=error_msg)
+
+    def _translate_api_error(self, exc: Exception, action: str) -> TradingError:
+        status = getattr(exc, "status_code", None)
+        details = getattr(exc, "error_msg", None)
+        detail_text = ""
+
+        if isinstance(details, dict):
+            detail_text = str(
+                details.get("error")
+                or details.get("message")
+                or details.get("detail")
+                or details
+            )
+        elif details:
+            detail_text = str(details)
+
+        if status == 401:
+            return TradingError(
+                "Your trading session expired. Please reconnect your wallet."
+            )
+        if status == 403:
+            return TradingError(
+                "This account is not allowed to place that trade right now."
+            )
+        if status == 429:
+            return TradingError(
+                "Too many requests hit the exchange. Please slow down briefly."
+            )
+        if status == 400 and "balance" in detail_text.lower():
+            return TradingError("You do not have enough balance to place this trade.")
+        if status is None:
+            return TradingError(
+                "The exchange timed out before confirming the request. "
+                "We checked for duplicates before retrying to avoid double fills."
+            )
+
+        if detail_text:
+            return TradingError(f"I could not {action}: {detail_text}")
+        return TradingError(f"I could not {action}. Please try again in a few seconds.")
+
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+
+class HeartbeatManager:
+    def __init__(self, client: Any, interval: float = 5.0) -> None:
+        self.client = client
+        self.interval = interval
+        self.heartbeat_id: str | None = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(self.interval, 0.1) * 2)
+        self._thread = None
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                heartbeat_response = self.client.post_heartbeat(self.heartbeat_id)
+                if isinstance(heartbeat_response, dict):
+                    self.heartbeat_id = (
+                        heartbeat_response.get("heartbeat_id")
+                        or heartbeat_response.get("id")
+                        or self.heartbeat_id
+                    )
+            except PolyApiException:
+                pass
+
+            if self._stop_event.wait(self.interval):
+                break
