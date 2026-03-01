@@ -139,3 +139,10 @@ Required keys in state dict passed to `render()`:
 - Table styling applies to entire rows via `style=` parameter
 - Empty data should show "—" placeholder, not crash
 - Always validate hasattr() before accessing object attributes
+
+## [2026-03-02] Task 18: BTC5MinBot Main Loop
+- `BTC5MinBot` lifecycle wired through `BaseBot` with `setup()`, `run_loop()`, and `shutdown()` including heartbeat/feed cleanup and final paper PnL summary.
+- `setup()` initializes all required components: MarketDiscovery, paper/live execution engine, BinanceFeed, IndicatorEngine, OrderBookAnalyzer, BTC5MinStrategy (SignalEngine wrapper), and BotDashboard.
+- The loop runs full market lifecycle orchestration: discover current market, wait for start window, fetch orderbook and candles, generate indicators + orderbook metrics + market odds, evaluate strategy, execute trades, update Rich Live dashboard, detect close, resolve paper positions, rotate to next market.
+- Guardrails implemented: no trading when less than 30 seconds remain, market exposure capped by `max_position_per_market`, and failed orders capped at 2 retries before skipping market.
+- In paper mode, synthetic orderbook fallback keeps strategy loop operational without live CLOB dependency while still exercising the full decision/execution path.

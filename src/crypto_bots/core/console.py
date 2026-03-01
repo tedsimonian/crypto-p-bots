@@ -8,8 +8,9 @@ from rich.logging import RichHandler
 class BotConsole:
     """Wrapper around Rich Console for bot-specific messaging with colors and emojis."""
 
-    def __init__(self):
+    def __init__(self, verbose: bool = False):
         """Initialize the bot console."""
+        self.verbose = verbose
         self.console = Console()
 
     def info(self, msg: str) -> None:

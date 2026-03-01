@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import requests
 
@@ -179,18 +179,21 @@ class MarketDiscovery:
 
         return market_info
 
-    def wait_for_next_market(self) -> MarketInfo:
+    def wait_for_next_market(
+        self, should_continue: Optional[Callable[[], bool]] = None
+    ) -> Optional[MarketInfo]:
         """Poll until a new tradable market becomes available.
 
         Checks for a current or upcoming market on each poll cycle,
         sleeping for ``poll_interval`` seconds between attempts.
 
         Returns:
-            MarketInfo as soon as a tradable market is found.
+            MarketInfo as soon as a tradable market is found, or None when
+            should_continue() reports shutdown requested.
         """
         self._console.info("Looking for the next 5-minute Bitcoin market...")
 
-        while True:
+        while should_continue is None or should_continue():
             # Invalidate cache so we get fresh data each poll
             self._cache_timestamp = 0.0
 
@@ -211,6 +214,8 @@ class MarketDiscovery:
                 self._poll_interval,
             )
             time.sleep(self._poll_interval)
+
+        return None
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -261,7 +266,9 @@ class MarketDiscovery:
 
         return data
 
-    def _parse_market(self, raw: dict[str, Any], event_title: str) -> Optional[MarketInfo]:
+    def _parse_market(
+        self, raw: dict[str, Any], event_title: str
+    ) -> Optional[MarketInfo]:
         """Convert a raw Gamma API market dict into a MarketInfo.
 
         Args:

@@ -1368,7 +1368,7 @@ print('PASS')"`
 
 ### Wave 4 — Integration (3 tasks, sequential dependencies)
 
-- [ ] 18. BTC 5-Minute Bot Main Loop
+- [x] 18. BTC 5-Minute Bot Main Loop
 
   **What to do**:
   - Create `src/crypto_bots/bots/btc_5min/bot.py` with:
@@ -1475,7 +1475,7 @@ print('Bot initialized in paper mode OK')"`
   - Message: `feat(btc-5min): add bot main loop and end-to-end integration`
   - Files: src/crypto_bots/bots/btc_5min/bot.py, src/crypto_bots/bots/btc_5min/strategy.py
 
-- [ ] 19. End-to-End Wiring & Paper Trading Test
+- [x] 19. End-to-End Wiring & Paper Trading Test
 
   **What to do**:
   - Wire the CLI to the bot:

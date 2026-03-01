@@ -1,16 +1,13 @@
 """CLI application for crypto trading bots using Typer."""
 
 import typer
-from typing import Optional
 from rich.panel import Panel
 from crypto_bots.core.config import Settings, load_settings, validate_settings
-from crypto_bots.core.console import BotConsole, format_usd
+from crypto_bots.core.console import BotConsole, format_usd, setup_logging
 
 app = typer.Typer(
     name="crypto-bot", help="Prediction market trading bots", rich_markup_mode="rich"
 )
-
-console = BotConsole()
 
 
 @app.command()
@@ -35,14 +32,31 @@ def start(
 ) -> None:
     """Start a trading bot with specified configuration."""
 
-    # Load base settings from environment
-    settings = load_settings()
+    if bot != "btc-5min":
+        BotConsole().error(
+            f"Unsupported bot '{bot}'. Only 'btc-5min' is supported right now."
+        )
+        raise typer.Exit(code=1)
 
-    # Override with CLI flags
-    settings.paper_mode = paper
-    settings.trade_amount = amount
-    settings.verbose = verbose
-    settings.min_edge = min_edge
+    # Load base settings from environment
+    env_settings = load_settings()
+    settings = Settings(
+        private_key=env_settings.private_key,
+        funder_address=env_settings.funder_address,
+        signature_type=env_settings.signature_type,
+        chain_id=env_settings.chain_id,
+        clob_host=env_settings.clob_host,
+        gamma_host=env_settings.gamma_host,
+        paper_mode=paper,
+        trade_amount=amount,
+        min_edge=min_edge,
+        heartbeat_interval=env_settings.heartbeat_interval,
+        poll_interval=env_settings.poll_interval,
+        max_position_per_market=env_settings.max_position_per_market,
+        verbose=verbose,
+    )
+    setup_logging(settings.verbose)
+    console = BotConsole(verbose=settings.verbose)
 
     # Validate settings
     try:
@@ -71,23 +85,23 @@ def start(
         input()
 
     # Initialize and start the bot
-    if bot == "btc-5min":
-        try:
-            from crypto_bots.bots.btc_5min.bot import BTC5MinBot
-            bot_instance = BTC5MinBot(settings, console)
-            bot_instance.start()
-        except ImportError:
-            console.error(f"Bot module not found: {bot}")
-            raise typer.Exit(code=1)
-    else:
-        console.error(f"Unknown bot type: {bot}")
+    try:
+        from crypto_bots.bots.btc_5min.bot import BTC5MinBot
+
+        bot_instance = BTC5MinBot(settings=settings, console=console)
+        bot_instance.start()
+    except KeyboardInterrupt:
+        # BaseBot already handles graceful shutdown; this is a final guard.
+        console.warning("Shutting down gracefully...")
+    except Exception as exc:
+        console.error(f"Bot failed to start: {exc}")
         raise typer.Exit(code=1)
 
 
 @app.command()
 def status() -> None:
     """Show bot status (placeholder)."""
-    console.info("Coming soon")
+    BotConsole().info("Coming soon")
 
 
 if __name__ == "__main__":
