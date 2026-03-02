@@ -1,8 +1,27 @@
-"""BTC 5-minute bot dashboard with Rich-based terminal UI."""
+"""BTC 5-minute bot dashboard with Rich-based terminal UI.
 
-from typing import Dict, Any, List
+Layout (every section has a fixed or ratio size — nothing shifts):
 
-from rich.console import RenderableType
+    ┌──────────────────── Status ─────────────────────────┐  size 6
+    │ ⏱ countdown │ STATUS │ BTC $price │ UP $x │ DN $y  │
+    │ Market question                                      │
+    │ signals …                                            │
+    │ PnL │ Win Rate │ Trades │ Balance                    │
+    ├────────────────┬─────────────────────────────────────┤
+    │ Positions      │ Trades                              │  size 10
+    ├────────────────┴─────────────────────────────────────┤
+    │ Logs (scrolling activity feed)                       │  ratio 1 (fills)
+    ├────────────────┬─────────────────────────────────────┤
+    │ Configuration  │ Analysis                            │  size 12
+    └────────────────┴─────────────────────────────────────┘
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
 from rich.layout import Layout
 from rich.panel import Panel
 from rich.table import Table
@@ -11,211 +30,396 @@ from rich.text import Text
 from crypto_bots.core.console import BotConsole, format_usd
 
 
-class BotDashboard:
-    """Renders a Rich-based terminal dashboard for the BTC 5-min bot."""
+# -----------------------------------------------------------------------
+# Dynamic renderable — countdown ticks at 4 fps via Rich Live, everything
+# else updates when the bot loop pushes a new state snapshot.
+# -----------------------------------------------------------------------
 
-    def __init__(self, console: BotConsole):
+
+class DynamicStatusLine:
+    """Full-width status bar rendered on every Rich Live frame."""
+
+    def __init__(self, state: Dict[str, Any]) -> None:
+        self._s = state
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        s = self._s
+        text = Text()
+
+        # ── Row 1: countdown │ status │ BTC price │ UP/DOWN prices ──
+        now = datetime.now(timezone.utc)
+        end = s.get("market_end_time")
+        start = s.get("market_start_time")
+
+        if end is not None:
+            if start is not None and now < start:
+                secs = max(0, int((start - now).total_seconds()))
+                label = f"Opens in {self._fmt(secs)}"
+                t_style = "bold cyan"
+            else:
+                secs = max(0, int((end - now).total_seconds()))
+                if secs == 0:
+                    label, t_style = "CLOSED", "bold red"
+                elif secs <= 15:
+                    label, t_style = self._fmt(secs), "bold red"
+                elif secs <= 60:
+                    label, t_style = self._fmt(secs), "bold yellow"
+                else:
+                    label, t_style = self._fmt(secs), "bold green"
+        else:
+            label, t_style = "Waiting for market", "dim"
+
+        text.append(f"\u23f1  {label}", style=t_style)
+
+        sep = "  \u2502  "
+        text.append(sep, style="dim")
+        ms = s.get("market_status", "UNKNOWN")
+        text.append(ms, style="bold green" if ms == "ACTIVE" else "bold red")
+
+        # BTC price — read from live feed at 4fps, fall back to snapshot
+        text.append(sep, style="dim")
+        crypto_feed = s.get("crypto_feed")
+        binance_feed = s.get("binance_feed")
+        btc = 0.0
+        if crypto_feed is not None and getattr(crypto_feed, "has_data", False):
+            btc = crypto_feed.get_current_price()
+        if btc == 0.0 and binance_feed is not None:
+            btc = binance_feed.get_current_price()
+        if btc == 0.0:
+            btc = s.get("btc_price", 0.0)
+
+        pc = 0.0
+        if crypto_feed is not None and getattr(crypto_feed, "has_data", False):
+            pc = crypto_feed.get_price_change_pct(300.0)
+        if pc == 0.0:
+            pc = s.get("price_change_5min", 0.0)
+
+        if pc > 0:
+            trend, pc_style = "\u2191", "green"
+        elif pc < 0:
+            trend, pc_style = "\u2193", "red"
+        else:
+            trend, pc_style = "\u2192", "cyan"
+        text.append(f"BTC ${btc:,.2f} ", style="bold white")
+        text.append(f"{trend} {pc:+.2f}%", style=pc_style)
+
+        # UP / DOWN prices — read from live feed at 4fps, fall back to snapshot
+        poly_feed = s.get("polymarket_feed")
+        up_p = 0.0
+        dn_p = 0.0
+        if poly_feed is not None:
+            up_p = poly_feed.get_up_price()
+            dn_p = poly_feed.get_down_price()
+        if up_p == 0.0:
+            up_p = s.get("up_price", 0.0)
+        if dn_p == 0.0:
+            dn_p = s.get("down_price", 0.0)
+        text.append(sep, style="dim")
+        text.append(f"UP ${up_p:.2f}", style="green")
+        text.append("  ", style="dim")
+        text.append(f"DN ${dn_p:.2f}", style="red")
+
+        # Entry (beat) price
+        entry = s.get("entry_price")
+        if entry is not None:
+            text.append(sep, style="dim")
+            text.append(f"Beat ${entry:,.2f}", style="bold magenta")
+
+        # ── Row 2: market question ──
+        text.append("\n")
+        text.append(s.get("market_name", "N/A"), style="cyan")
+
+        # ── Row 3: signals ──
+        text.append("\n")
+        signals: list[Dict[str, Any]] = s.get("signals", [])
+        if signals:
+            for i, sig in enumerate(signals):
+                if i > 0:
+                    text.append(sep, style="dim")
+                name = sig.get("name", "?")
+                val = sig.get("value", 0.0)
+                conf = sig.get("confidence", 0.0)
+                v_style = "green" if val > 0.1 else "red" if val < -0.1 else "yellow"
+                c_style = "green" if conf >= 0.6 else "yellow" if conf >= 0.3 else "red"
+                text.append(f"{name} ", style="dim")
+                text.append(f"{val:+.2f}", style=v_style)
+                text.append(f" ({conf:.0%})", style=c_style)
+        else:
+            text.append("Signals: waiting for data\u2026", style="dim")
+
+        # ── Row 4: summary ──
+        text.append("\n")
+        pnl = s.get("total_pnl", 0.0)
+        pnl_style = "green" if pnl >= 0 else "red"
+        text.append(f"PnL: {format_usd(pnl)}", style=pnl_style)
+        text.append(sep, style="dim")
+        text.append(f"Win: {s.get('win_rate', 0.0):.1%}", style="cyan")
+        text.append(sep, style="dim")
+        text.append(f"Trades: {s.get('trades_today', 0)}", style="cyan")
+        text.append(sep, style="dim")
+        text.append(f"Balance: {format_usd(s.get('balance', 0.0))}", style="cyan")
+
+        yield from text.__rich_console__(console, options)
+
+    @staticmethod
+    def _fmt(seconds: int) -> str:
+        if seconds <= 0:
+            return "0s"
+        m, sec = divmod(seconds, 60)
+        return f"{sec}s left" if m == 0 else f"{m}m {sec:02d}s left"
+
+
+# -----------------------------------------------------------------------
+# Dashboard
+# -----------------------------------------------------------------------
+
+
+class BotDashboard:
+    """Renders the full terminal dashboard for the BTC 5-min bot."""
+
+    def __init__(self, console: BotConsole) -> None:
         self.console = console
 
+    # ------------------------------------------------------------------ #
+    # Top-level render
+    # ------------------------------------------------------------------ #
+
     def render(self, state: Dict[str, Any]) -> RenderableType:
-        """Render the complete dashboard from bot state."""
-        layout = Layout(name="root")
-        layout.split_column(
-            Layout(name="header", size=3),
-            Layout(name="main"),
-            Layout(name="footer", size=3),
+        root = Layout(name="root")
+        root.split_column(
+            Layout(name="status", size=6),
+            Layout(name="data_row", size=14),
+            Layout(name="logs"),  # ratio=1 fills remaining
+            Layout(name="bottom_row", size=12),
         )
 
-        layout["header"].update(self._render_market_panel(state))
-
-        layout["main"].split_row(
-            Layout(name="left"),
-            Layout(name="right"),
-        )
-
-        layout["left"].split_column(
-            Layout(name="price", size=3),
-            Layout(name="signals", size=6),
-            Layout(name="positions"),
-        )
-
-        layout["left"]["price"].update(self._render_price_panel(state))
-        layout["left"]["signals"].update(self._render_signal_panel(state))
-        layout["left"]["positions"].update(self._render_position_table(state))
-        layout["right"].update(self._render_trade_log(state))
-        layout["footer"].update(self._render_summary_bar(state))
-
-        return layout
-
-    def _render_market_panel(self, state: Dict[str, Any]) -> Panel:
-        market_name = state.get("market_name", "N/A")
-        time_remaining = self._format_time_remaining(
-            state.get("time_remaining_seconds", 0)
-        )
-        market_status = state.get("market_status", "UNKNOWN")
-        status_color = "green" if market_status == "ACTIVE" else "red"
-
-        content = Text()
-        content.append(f"Market: {market_name}  |  ", style="cyan")
-        content.append(f"Time: {time_remaining}  |  ", style="cyan")
-        content.append(f"Status: {market_status}", style=status_color)
-
-        return Panel(content, title="[bold cyan]Market[/bold cyan]", expand=False)
-
-    def _render_price_panel(self, state: Dict[str, Any]) -> Panel:
-        btc_price = state.get("btc_price", 0.0)
-        price_change = state.get("price_change_5min", 0.0)
-
-        if price_change > 0:
-            trend, color = "↑", "green"
-        elif price_change < 0:
-            trend, color = "↓", "red"
-        else:
-            trend, color = "→", "cyan"
-
-        content = Text()
-        content.append(f"${btc_price:,.2f}  ", style="bold white")
-        content.append(f"{trend} {price_change:+.2f}%", style=color)
-
-        return Panel(content, title="[bold cyan]BTC Price[/bold cyan]", expand=False)
-
-    def _render_signal_panel(self, state: Dict[str, Any]) -> Panel:
-        signals = state.get("signals", [])
-
-        if not signals:
-            return Panel(
-                Text("No signals", style="dim"),
-                title="[bold cyan]Signals[/bold cyan]",
+        # Status — dynamic countdown + BTC + Up/Down + signals + summary
+        root["status"].update(
+            Panel(
+                DynamicStatusLine(state),
+                title="[bold cyan]Status[/bold cyan]",
             )
+        )
 
-        content = Text()
-        for i, signal in enumerate(signals):
-            if i > 0:
-                content.append("\n")
+        # Positions | Trades — side by side, compact
+        root["data_row"].split_row(
+            Layout(name="positions"),
+            Layout(name="trades"),
+        )
+        root["data_row"]["positions"].update(self._render_positions(state))
+        root["data_row"]["trades"].update(self._render_trades(state))
 
-            name = signal.get("name", "Unknown")
-            value = signal.get("value", 0.0)
-            confidence = signal.get("confidence", 0.0)
+        # Logs — scrolling activity feed
+        root["logs"].update(self._render_logs(state))
 
-            if confidence >= 0.8:
-                conf_color = "bold green"
-            elif confidence >= 0.6:
-                conf_color = "green"
-            elif confidence >= 0.4:
-                conf_color = "yellow"
-            else:
-                conf_color = "red"
+        # Config | Analysis — split view
+        root["bottom_row"].split_row(
+            Layout(name="config"),
+            Layout(name="analysis"),
+        )
+        root["bottom_row"]["config"].update(self._render_config(state))
+        root["bottom_row"]["analysis"].update(self._render_analysis(state))
 
-            content.append(f"{name}: ", style="cyan")
-            content.append(f"{value:+.4f} ", style="white")
-            content.append(f"({confidence:.0%})", style=conf_color)
+        return root
 
-        return Panel(content, title="[bold cyan]Signals[/bold cyan]")
+    # ------------------------------------------------------------------ #
+    # Positions (compact)
+    # ------------------------------------------------------------------ #
 
-    def _render_position_table(self, state: Dict[str, Any]) -> Panel:
+    def _render_positions(self, state: Dict[str, Any]) -> Panel:
         positions = state.get("positions", [])
 
-        table = Table(show_header=True, header_style="bold cyan", expand=True)
-        table.add_column("Direction", style="cyan")
-        table.add_column("Shares", justify="right")
-        table.add_column("Avg Cost", justify="right")
-        table.add_column("Total Cost", justify="right")
-        table.add_column("Value If Win", justify="right")
-        table.add_column("PnL", justify="right")
+        tbl = Table(
+            show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
+        )
+        tbl.add_column("Dir", style="cyan", width=4)
+        tbl.add_column("Shares", justify="right")
+        tbl.add_column("Cost", justify="right")
+        tbl.add_column("PnL", justify="right")
 
         if not positions:
-            table.add_row("—", "—", "—", "—", "—", "—")
+            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014")
         else:
             for pos in positions:
-                # Determine direction from token side stored in position key
-                # Position side is always "BUY", direction comes from context
-                direction = pos.direction if pos.direction else "—"
-                dir_color = "green" if direction == "UP" else "red" if direction == "DOWN" else "white"
-
-                size_str = f"{pos.size:.1f}"
-                avg_cost = f"${pos.entry_price:.4f}"
-                total_cost = format_usd(pos.size * pos.entry_price)
-                value_if_win = format_usd(pos.size * 1.0)
-
+                d = pos.direction if pos.direction else "\u2014"
+                dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
                 pnl = pos.unrealized_pnl
-                pnl_str = format_usd(pnl)
-                pnl_color = "green" if pnl >= 0 else "red"
-
-                table.add_row(
-                    Text(direction, style=f"bold {dir_color}"),
-                    size_str,
-                    avg_cost,
-                    total_cost,
-                    value_if_win,
-                    Text(pnl_str, style=pnl_color),
+                tbl.add_row(
+                    Text(d, style=f"bold {dc}"),
+                    f"{pos.size:.1f}",
+                    format_usd(pos.size * pos.entry_price),
+                    Text(format_usd(pnl), style="green" if pnl >= 0 else "red"),
                 )
 
-        return Panel(table, title="[bold cyan]Positions[/bold cyan]")
+        return Panel(tbl, title="[bold cyan]Positions[/bold cyan]")
 
-    def _render_trade_log(self, state: Dict[str, Any]) -> Panel:
+    # ------------------------------------------------------------------ #
+    # Trades (compact — last 5)
+    # ------------------------------------------------------------------ #
+
+    def _render_trades(self, state: Dict[str, Any]) -> Panel:
         trades = state.get("trades", [])
 
-        table = Table(show_header=True, header_style="bold cyan", expand=True)
-        table.add_column("Time", style="cyan")
-        table.add_column("Direction")
-        table.add_column("Shares", justify="right")
-        table.add_column("Price", justify="right")
-        table.add_column("Cost", justify="right")
+        tbl = Table(
+            show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
+        )
+        tbl.add_column("Time", style="cyan", width=8)
+        tbl.add_column("Dir", width=4)
+        tbl.add_column("Shares", justify="right")
+        tbl.add_column("Price", justify="right")
+        tbl.add_column("Value", justify="right")
 
         if not trades:
-            table.add_row("—", "—", "—", "—", "—")
+            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
         else:
-            # Newest first, last 10
-            recent_trades = list(reversed(trades[-10:]))
-            for trade in recent_trades:
-                timestamp = (
+            for trade in reversed(trades[-5:]):
+                ts = (
                     trade.timestamp.strftime("%H:%M:%S")
                     if hasattr(trade, "timestamp")
                     else "N/A"
                 )
-
-                direction = getattr(trade, "direction", "—")
-                dir_color = "green" if direction == "UP" else "red" if direction == "DOWN" else "white"
-
-                size_str = f"{trade.size:.1f}"
-                price_str = f"${trade.price:.4f}"
-                total_cost = format_usd(getattr(trade, "total_cost", trade.size * trade.price))
-
-                table.add_row(
-                    timestamp,
-                    Text(direction, style=f"bold {dir_color}"),
-                    size_str,
-                    price_str,
-                    total_cost,
+                d = getattr(trade, "direction", "\u2014")
+                dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
+                total_value = getattr(trade, "total_cost", trade.size * trade.price)
+                tbl.add_row(
+                    ts,
+                    Text(d, style=f"bold {dc}"),
+                    f"{trade.size:.1f}",
+                    f"${trade.price:.4f}",
+                    format_usd(total_value),
                 )
 
-        return Panel(table, title="[bold cyan]Trades (newest first)[/bold cyan]")
+        return Panel(tbl, title="[bold cyan]Trades[/bold cyan]")
 
-    def _render_summary_bar(self, state: Dict[str, Any]) -> Panel:
-        total_pnl = state.get("total_pnl", 0.0)
-        win_rate = state.get("win_rate", 0.0)
-        trades_today = state.get("trades_today", 0)
-        balance = state.get("balance", 0.0)
+    # ------------------------------------------------------------------ #
+    # Logs (scrolling activity feed)
+    # ------------------------------------------------------------------ #
 
-        pnl_color = "green" if total_pnl >= 0 else "red"
-        pnl_str = format_usd(total_pnl)
+    def _render_logs(self, state: Dict[str, Any]) -> Panel:
+        log_entries: list[tuple[str, str, str]] = state.get("log_entries", [])
 
         content = Text()
-        content.append(f"Total PnL: {pnl_str}  |  ", style=pnl_color)
-        content.append(f"Win Rate: {win_rate:.1%}  |  ", style="cyan")
-        content.append(f"Trades: {trades_today}  |  ", style="cyan")
-        content.append(f"Balance: {format_usd(balance)}", style="cyan")
-
-        return Panel(content, title="[bold cyan]Summary[/bold cyan]", expand=False)
-
-    def _format_time_remaining(self, seconds: int) -> str:
-        if seconds <= 0:
-            return "0 seconds left"
-        minutes = seconds // 60
-        secs = seconds % 60
-        if minutes == 0:
-            return f"{secs} second{'s' if secs != 1 else ''} left"
-        elif secs == 0:
-            return f"{minutes} minute{'s' if minutes != 1 else ''} left"
+        if not log_entries:
+            content.append("No activity yet\u2026", style="dim")
         else:
-            return f"{minutes} minute{'s' if minutes != 1 else ''} {secs} second{'s' if secs != 1 else ''} left"
+            for i, (ts, msg, style) in enumerate(log_entries):
+                if i > 0:
+                    content.append("\n")
+                content.append(f"{ts} ", style="dim")
+                content.append(msg, style=style)
+
+        return Panel(content, title="[bold cyan]Logs[/bold cyan]")
+
+    # ------------------------------------------------------------------ #
+    # Configuration
+    # ------------------------------------------------------------------ #
+
+    def _render_config(self, state: Dict[str, Any]) -> Panel:
+        cfg: Dict[str, Any] = state.get("config", {})
+
+        tbl = Table(show_header=False, expand=True, box=None, padding=(0, 1))
+        tbl.add_column("Key", style="dim", width=10)
+        tbl.add_column("Value")
+
+        mode = "PAPER" if cfg.get("paper_mode", True) else "LIVE"
+        tbl.add_row("Mode", Text(mode, style="cyan" if mode == "PAPER" else "bold red"))
+        risk_pct = cfg.get("risk_pct")
+        if risk_pct is not None:
+            tbl.add_row("Amount", Text(f"{risk_pct:.1f}% of balance", style="bold yellow"))
+        else:
+            tbl.add_row("Amount", format_usd(cfg.get("trade_amount", 0)))
+        tbl.add_row("Min Edge", f"{cfg.get('min_edge', 0):.2%}")
+        tbl.add_row("Max Pos", format_usd(cfg.get("max_position_per_market", 0)))
+
+        tsl = cfg.get("trailing_stop_loss_pct")
+        tbl.add_row(
+            "Stop Loss",
+            Text(f"{tsl:.1f}%", style="magenta") if tsl else Text("OFF", style="dim"),
+        )
+        tsw = cfg.get("trailing_stop_win_pct")
+        tbl.add_row(
+            "Stop Win",
+            Text(f"{tsw:.1f}%", style="magenta") if tsw else Text("OFF", style="dim"),
+        )
+        tbl.add_row("Poll", f"{cfg.get('poll_interval', 0):.1f}s")
+
+        # Hard loss limit
+        hl_pct = cfg.get("hard_loss_limit_pct")
+        hl_usd = cfg.get("hard_loss_limit_usd")
+        if hl_pct is not None or hl_usd is not None:
+            parts: list[str] = []
+            if hl_pct is not None:
+                parts.append(f"{hl_pct:.1f}%")
+            if hl_usd is not None:
+                parts.append(format_usd(hl_usd))
+            tbl.add_row(
+                "Hard Loss",
+                Text(" / ".join(parts), style="bold red"),
+            )
+        else:
+            tbl.add_row("Hard Loss", Text("OFF", style="dim"))
+
+        # Risk rule + min balance
+        risk = cfg.get("risk_pct")
+        if risk is not None:
+            tbl.add_row(
+                "Risk Rule",
+                Text(f"{risk:.1f}%/trade", style="bold yellow"),
+            )
+        min_bal = cfg.get("min_balance")
+        min_bal_pct = cfg.get("min_balance_pct")
+        peak_bal = cfg.get("peak_balance", 0.0)
+        if min_bal is not None or min_bal_pct is not None:
+            parts_mb: list[str] = []
+            if min_bal is not None:
+                parts_mb.append(format_usd(min_bal))
+            if min_bal_pct is not None:
+                pct_floor = peak_bal * min_bal_pct / 100.0 if peak_bal > 0 else 0.0
+                parts_mb.append(f"{min_bal_pct:.0f}%={format_usd(pct_floor)}")
+            tbl.add_row(
+                "Min Bal",
+                Text(" / ".join(parts_mb), style="bold red"),
+            )
+        else:
+            tbl.add_row("Min Bal", Text("OFF", style="dim"))
+
+        return Panel(tbl, title="[bold cyan]Config[/bold cyan]")
+
+    # ------------------------------------------------------------------ #
+    # Analysis (momentum + strategy verbose output)
+    # ------------------------------------------------------------------ #
+
+    def _render_analysis(self, state: Dict[str, Any]) -> Panel:
+        analysis_log: List[str] = state.get("analysis_log", [])
+
+        content = Text()
+        if not analysis_log:
+            content.append("Waiting for analysis data\u2026", style="dim")
+        else:
+            for i, line in enumerate(analysis_log):
+                if i > 0:
+                    content.append("\n")
+
+                lower = line.lower()
+                if "stop fired" in lower:
+                    style = "bold red"
+                elif any(kw in lower for kw in ("upward", "buying", "buy_up")):
+                    style = "green"
+                elif any(kw in lower for kw in ("downward", "selling", "buy_down")):
+                    style = "red"
+                elif "hold" in lower or "neutral" in lower or "balanced" in lower:
+                    style = "yellow"
+                elif "trailing" in lower:
+                    style = "magenta"
+                else:
+                    style = "cyan"
+
+                content.append(line, style=style)
+
+        return Panel(
+            content,
+            title="[bold cyan]Analysis[/bold cyan]",
+            subtitle="[dim]momentum \u2022 orderbook \u2022 odds \u2022 decision[/dim]",
+        )

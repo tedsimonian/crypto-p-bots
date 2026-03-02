@@ -62,6 +62,18 @@ class BinanceFeed(BaseFeed):
                 return None
             return self._candles[-1]
 
+    def get_current_price(self) -> float:
+        """Get the real-time BTC price from the live (incomplete) candle.
+
+        Falls back to the last closed candle if no live data yet.
+        Returns 0.0 if no data is available at all.
+        """
+        with self._lock:
+            if self._current_candle is not None:
+                return self._current_candle.close
+            if self._candles:
+                return self._candles[-1].close
+            return 0.0
     def get_history(self, count: int = 100) -> list[CandleData]:
         """Get the last N closed candles from the rolling buffer."""
         with self._lock:

@@ -47,6 +47,7 @@ class IndicatorEngine:
 
     def __init__(self, console: BotConsole) -> None:
         self._console: BotConsole = console
+        self.last_momentum_note: str = ""
 
     # ------------------------------------------------------------------
     # Public API
@@ -128,7 +129,11 @@ class IndicatorEngine:
         return result
 
     def _log_momentum(self, indicators: dict[str, float]) -> None:
-        """Print a plain-English momentum summary in verbose mode."""
+        """Build a plain-English momentum summary and store it for dashboard display.
+
+        The note is stored in ``last_momentum_note`` so the dashboard can
+        render it in a fixed section without printing to the console.
+        """
         rsi = indicators["rsi_14"]
         close_above_avg = indicators["ema_9"] > indicators["ema_21"]
 
@@ -141,6 +146,6 @@ class IndicatorEngine:
 
         position = "above" if close_above_avg else "below"
 
-        self._console.info(
+        self.last_momentum_note = (
             f"Bitcoin momentum: {direction} (RSI {rsi:.0f}, price {position} average)"
         )

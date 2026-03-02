@@ -1,5 +1,7 @@
 """CLI application for crypto trading bots using Typer."""
 
+from typing import Optional
+
 import typer
 from rich.panel import Panel
 from crypto_bots.core.config import Settings, load_settings, validate_settings
@@ -12,22 +14,141 @@ app = typer.Typer(
 
 @app.command()
 def start(
-    bot: str = typer.Argument(..., help="Bot type to start (e.g., 'btc-5min')"),
+    bot: str = typer.Argument(..., help="Bot type to run. Currently supported: 'btc-5min'"),
+    # ── General ──────────────────────────────────────────────────────
     paper: bool = typer.Option(
         False,
         "--paper",
         "-p",
         envvar="PAPER_MODE",
-        help="Enable paper trading mode (no real money)",
-    ),
-    amount: float = typer.Option(
-        5.0, "--amount", "-a", envvar="TRADE_AMOUNT", help="Trade amount in dollars"
+        help="Simulate trades without real money. [default: off]",
+        rich_help_panel="General",
     ),
     verbose: bool = typer.Option(
-        False, "--verbose", "-v", help="Enable verbose logging"
+        False,
+        "--verbose",
+        "-v",
+        help="Show detailed debug output in the log panel.",
+        rich_help_panel="General",
+    ),
+    # ── Trade Sizing ─────────────────────────────────────────────────
+    amount: float = typer.Option(
+        1.0,
+        "--amount",
+        "-a",
+        envvar="TRADE_AMOUNT",
+        help=(
+            "Fixed USD amount per trade. Ignored when --risk-pct is set. "
+            "[value: dollars, e.g. 1.0]"
+        ),
+        rich_help_panel="Trade Sizing",
+    ),
+    max_position: float = typer.Option(
+        5.0,
+        "--max-position",
+        "-m",
+        envvar="MAX_POSITION_PER_MARKET",
+        help=(
+            "Maximum total exposure in one market. Bot won't open new "
+            "positions once this cap is reached. [value: dollars, e.g. 5.0]"
+        ),
+        rich_help_panel="Trade Sizing",
+    ),
+    risk_pct: Optional[float] = typer.Option(
+        None,
+        "--risk-pct",
+        "-x",
+        help=(
+            "X% risk rule — risk this % of current account balance per trade. "
+            "Overrides --amount. Trade size scales up with wins and down with "
+            "losses. [value: 0-100, e.g. 2 = risk 2% per trade]"
+        ),
+        rich_help_panel="Trade Sizing",
+    ),
+    reinvest_pct: float = typer.Option(
+        70.0,
+        "--reinvest-pct",
+        "-r",
+        help=(
+            "Percentage of net profits the bot can reinvest above the max "
+            "position cap. [value: 0-100, e.g. 70 = reinvest 70% of winnings]"
+        ),
+        rich_help_panel="Trade Sizing",
     ),
     min_edge: float = typer.Option(
-        0.10, "--min-edge", envvar="MIN_EDGE", help="Minimum edge threshold for trades"
+        0.10,
+        "--min-edge",
+        "-e",
+        envvar="MIN_EDGE",
+        help=(
+            "Minimum edge required before the bot will trade. Higher = more "
+            "selective. [value: 0-1 decimal, e.g. 0.10 = 10% edge required]"
+        ),
+        rich_help_panel="Trade Sizing",
+    ),
+    # ── Risk Management ──────────────────────────────────────────────
+    trailing_stop_loss: Optional[float] = typer.Option(
+        None,
+        "--trailing-stop-loss",
+        "-l",
+        help=(
+            "Trailing stop loss — sell all positions if their value drops "
+            "this % from peak. [value: 0-100, e.g. 10 = sell on 10% drop]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    trailing_stop_win: Optional[float] = typer.Option(
+        None,
+        "--trailing-stop-win",
+        "-w",
+        help=(
+            "Trailing stop win — once profitable, sell if profit pulls back "
+            "this % of cost basis from peak. [value: 0-100, e.g. 5]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    hard_loss_pct: Optional[float] = typer.Option(
+        None,
+        "--hard-loss-pct",
+        "-L",
+        help=(
+            "Hard loss limit as % of starting capital. Bot shuts down when "
+            "cumulative losses reach this threshold. "
+            "[value: 0-100, e.g. 50 = stop after losing 50%]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    hard_loss_usd: Optional[float] = typer.Option(
+        None,
+        "--hard-loss-usd",
+        "-U",
+        help=(
+            "Hard loss limit as flat USD amount. Bot shuts down when "
+            "cumulative losses reach this dollar value. "
+            "[value: dollars, e.g. 10 = stop after losing $10]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    min_balance: Optional[float] = typer.Option(
+        None,
+        "--min-balance",
+        "-b",
+        help=(
+            "Minimum account balance floor (flat USD). Bot shuts down if "
+            "balance falls to or below this amount. [value: dollars, e.g. 100]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    min_balance_pct: Optional[float] = typer.Option(
+        None,
+        "--min-balance-pct",
+        "-B",
+        help=(
+            "Minimum balance floor as % of peak balance (high-water mark). "
+            "Floor rises as account grows. E.g. start $20, peak $100, 50% "
+            "= floor is $50. [value: 0-100, e.g. 50]"
+        ),
+        rich_help_panel="Risk Management",
     ),
 ) -> None:
     """Start a trading bot with specified configuration."""
@@ -52,11 +173,18 @@ def start(
         min_edge=min_edge,
         heartbeat_interval=env_settings.heartbeat_interval,
         poll_interval=env_settings.poll_interval,
-        max_position_per_market=env_settings.max_position_per_market,
-        verbose=verbose,
+        max_position_per_market=max_position,
+        trailing_stop_loss_pct=trailing_stop_loss,
+        trailing_stop_win_pct=trailing_stop_win,
+        profit_reinvest_pct=reinvest_pct,
+        hard_loss_limit_pct=hard_loss_pct,
+        hard_loss_limit_usd=hard_loss_usd,
+        risk_pct=risk_pct,
+        min_balance=min_balance,
+        min_balance_pct=min_balance_pct,
     )
-    setup_logging(settings.verbose)
     console = BotConsole(verbose=settings.verbose)
+    setup_logging(settings.verbose, console=console.console)
 
     # Validate settings
     try:
@@ -67,11 +195,20 @@ def start(
 
     # Print banner
     mode = "PAPER" if settings.paper_mode else "LIVE"
+    tsl_text = f"{settings.trailing_stop_loss_pct:.1f}%" if settings.trailing_stop_loss_pct else "OFF"
+    tsw_text = f"{settings.trailing_stop_win_pct:.1f}%" if settings.trailing_stop_win_pct else "OFF"
     banner_text = (
         f"[bold cyan]Bot:[/bold cyan] {bot}\n"
         f"[bold cyan]Mode:[/bold cyan] {mode}\n"
         f"[bold cyan]Amount:[/bold cyan] {format_usd(settings.trade_amount)}\n"
-        f"[bold cyan]Min Edge:[/bold cyan] {settings.min_edge:.2%}"
+        f"[bold cyan]Max Position:[/bold cyan] {format_usd(settings.max_position_per_market)}\n"
+        f"[bold cyan]Reinvest:[/bold cyan] {settings.profit_reinvest_pct:.0f}% of profits\n"
+        f"[bold cyan]Min Edge:[/bold cyan] {settings.min_edge:.2%}\n"
+        f"[bold cyan]Trailing Stop Loss:[/bold cyan] {tsl_text}\n"
+        f"[bold cyan]Trailing Stop Win:[/bold cyan] {tsw_text}\n"
+        f"[bold cyan]Hard Loss Limit:[/bold cyan] {_hard_loss_text(settings)}\n"
+        f"[bold cyan]Risk Rule:[/bold cyan] {_risk_rule_text(settings)}\n"
+        f"[bold cyan]Min Balance:[/bold cyan] {_min_balance_text(settings)}"
     )
     console.console.print(
         Panel(banner_text, title="[bold]Starting Bot[/bold]", expand=False)
@@ -97,6 +234,32 @@ def start(
         console.error(f"Bot failed to start: {exc}")
         raise typer.Exit(code=1)
 
+
+def _hard_loss_text(settings: Settings) -> str:
+    """Format the hard loss limit for display."""
+    parts: list[str] = []
+    if settings.hard_loss_limit_pct is not None:
+        parts.append(f"{settings.hard_loss_limit_pct:.1f}%")
+    if settings.hard_loss_limit_usd is not None:
+        parts.append(format_usd(settings.hard_loss_limit_usd))
+    return " / ".join(parts) if parts else "OFF"
+
+
+def _risk_rule_text(settings: Settings) -> str:
+    """Format the risk rule for display."""
+    if settings.risk_pct is not None:
+        return f"{settings.risk_pct:.1f}% of account per trade"
+    return "OFF (fixed amount)"
+
+
+def _min_balance_text(settings: Settings) -> str:
+    """Format the min balance floor for display."""
+    parts: list[str] = []
+    if settings.min_balance is not None:
+        parts.append(format_usd(settings.min_balance))
+    if settings.min_balance_pct is not None:
+        parts.append(f"{settings.min_balance_pct:.1f}% of peak")
+    return " / ".join(parts) if parts else "OFF"
 
 @app.command()
 def status() -> None:

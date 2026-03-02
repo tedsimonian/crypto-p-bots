@@ -19,7 +19,7 @@ class MarketInfo:
     tick_size: float
     neg_risk: bool
     is_active: bool
-
+    reference_price: float = 0.0  # BTC beat price parsed from question text
 
 @dataclass
 class OrderRequest:

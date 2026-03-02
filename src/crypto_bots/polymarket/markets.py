@@ -7,6 +7,7 @@ timestamps are aligned to 300-second (5-minute) boundaries.
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
@@ -212,17 +213,21 @@ class MarketDiscovery:
         if accepting is not None:
             is_active = is_active and accepting
 
+        question = raw.get("question", "")
+        reference_price = _extract_reference_price(question)
+
         return MarketInfo(
             condition_id=condition_id,
             token_id_yes=token_ids[0],
             token_id_no=token_ids[1],
-            question=raw.get("question", ""),
+            question=question,
             slug=slug,
             start_time=start_time,
             end_time=end_time,
             tick_size=tick_size,
             neg_risk=event_neg_risk,
             is_active=is_active,
+            reference_price=reference_price,
         )
 
 
@@ -268,3 +273,24 @@ def _format_market_label(market: MarketInfo) -> str:
         return f"Bitcoin Up or Down {start_str}-{end_str}"
     except Exception:
         return market.question or f"BTC 5-min market ({market.condition_id[:12]}...)"
+
+
+# Regex: match $12,345 or $12,345.67 or $123456.78
+_PRICE_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
+
+
+def _extract_reference_price(question: str) -> float:
+    """Parse the BTC reference/beat price from a market question.
+
+    Polymarket question text embeds the beat price, e.g.:
+        'Will the price of Bitcoin ... be above $87,567.05 ...'
+
+    Returns 0.0 if no price could be extracted.
+    """
+    match = _PRICE_RE.search(question)
+    if match is None:
+        return 0.0
+    try:
+        return float(match.group(1).replace(",", ""))
+    except (ValueError, TypeError):
+        return 0.0

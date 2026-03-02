@@ -1,7 +1,9 @@
 """Configuration management for crypto trading bots."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Optional
+
 from dotenv import load_dotenv
 
 
@@ -27,11 +29,42 @@ class Settings:
 
     # Trading parameters
     paper_mode: bool = True
-    trade_amount: float = 5.0
+    trade_amount: float = 1.0
     min_edge: float = 0.10
     heartbeat_interval: float = 5.0
     poll_interval: float = 10.0
-    max_position_per_market: float = 50.0
+    max_position_per_market: float = 5.0
+
+    # Trailing stop parameters (percentage, e.g. 10.0 = 10%)
+    # None means disabled.
+    trailing_stop_loss_pct: Optional[float] = None
+    trailing_stop_win_pct: Optional[float] = None
+
+    # Hard loss limit: once cumulative losses reach this threshold the bot
+    # shuts down immediately.  Specify as a percentage of starting capital
+    # (e.g. 50.0 = stop after losing 50%) or as a flat USD amount.
+    # None means disabled.
+    hard_loss_limit_pct: Optional[float] = None
+    hard_loss_limit_usd: Optional[float] = None
+
+    # Dynamic risk sizing (X% rule).  When set, each trade risks this
+    # percentage of the current account balance instead of a fixed amount.
+    # e.g. 2.0 = risk 2% of balance per trade.  None means disabled
+    # (fixed trade_amount is used instead).
+    risk_pct: Optional[float] = None
+
+    # Minimum balance floor.  If the account balance falls to or below
+    # this value the bot shuts down to preserve remaining capital.
+    # Flat USD (min_balance) or percentage of peak balance (min_balance_pct).
+    # When min_balance_pct is used, the floor rises as the account grows
+    # (high-water mark).  Both can be set; whichever yields the higher
+    # floor wins.  None means disabled.
+    min_balance: Optional[float] = None
+    min_balance_pct: Optional[float] = None
+
+    # Profit reinvestment: what % of net profits can be added to max position.
+    # e.g. 70.0 means if the bot earned $2 profit, max position grows by $1.40.
+    profit_reinvest_pct: float = 70.0
 
     # UI flags
     verbose: bool = False
@@ -67,14 +100,34 @@ def load_settings() -> Settings:
     paper_mode_str = os.getenv("PAPER_MODE", "true")
     paper_mode = _parse_bool(paper_mode_str)
 
-    trade_amount = float(os.getenv("TRADE_AMOUNT", "5.0"))
+    trade_amount = float(os.getenv("TRADE_AMOUNT", "1.0"))
     min_edge = float(os.getenv("MIN_EDGE", "0.10"))
     heartbeat_interval = float(os.getenv("HEARTBEAT_INTERVAL", "5.0"))
     poll_interval = float(os.getenv("POLL_INTERVAL", "10.0"))
-    max_position_per_market = float(os.getenv("MAX_POSITION_PER_MARKET", "50.0"))
+    max_position_per_market = float(os.getenv("MAX_POSITION_PER_MARKET", "5.0"))
 
     verbose_str = os.getenv("VERBOSE", "false")
     verbose = _parse_bool(verbose_str)
+
+    # Trailing stops from environment (rarely used; CLI flags are primary)
+    tsl_raw = os.getenv("TRAILING_STOP_LOSS_PCT")
+    trailing_stop_loss_pct = float(tsl_raw) if tsl_raw else None
+    tsw_raw = os.getenv("TRAILING_STOP_WIN_PCT")
+    trailing_stop_win_pct = float(tsw_raw) if tsw_raw else None
+
+    # Hard loss limits from environment (rarely used; CLI flags are primary)
+    hl_pct_raw = os.getenv("HARD_LOSS_LIMIT_PCT")
+    hard_loss_limit_pct = float(hl_pct_raw) if hl_pct_raw else None
+    hl_usd_raw = os.getenv("HARD_LOSS_LIMIT_USD")
+    hard_loss_limit_usd = float(hl_usd_raw) if hl_usd_raw else None
+
+    # Dynamic risk sizing from environment
+    risk_pct_raw = os.getenv("RISK_PCT")
+    risk_pct = float(risk_pct_raw) if risk_pct_raw else None
+    min_balance_raw = os.getenv("MIN_BALANCE")
+    min_balance_pct_raw = os.getenv("MIN_BALANCE_PCT")
+    min_balance_pct = float(min_balance_pct_raw) if min_balance_pct_raw else None
+    min_balance = float(min_balance_raw) if min_balance_raw else None
 
     return Settings(
         private_key=private_key,
@@ -89,7 +142,14 @@ def load_settings() -> Settings:
         heartbeat_interval=heartbeat_interval,
         poll_interval=poll_interval,
         max_position_per_market=max_position_per_market,
+        trailing_stop_loss_pct=trailing_stop_loss_pct,
+        trailing_stop_win_pct=trailing_stop_win_pct,
         verbose=verbose,
+        hard_loss_limit_pct=hard_loss_limit_pct,
+        hard_loss_limit_usd=hard_loss_limit_usd,
+        risk_pct=risk_pct,
+        min_balance=min_balance,
+        min_balance_pct=min_balance_pct,
     )
 
 
@@ -110,4 +170,47 @@ def validate_settings(settings: Settings) -> None:
         if not settings.funder_address:
             raise ConfigError(
                 "FUNDER_ADDRESS environment variable is required when paper_mode is False"
+            )
+
+    # Validate trailing stop percentages
+    if settings.trailing_stop_loss_pct is not None:
+        if not (0.0 < settings.trailing_stop_loss_pct <= 100.0):
+            raise ConfigError(
+                f"trailing-stop-loss must be between 0 and 100 (got {settings.trailing_stop_loss_pct})"
+            )
+    if settings.trailing_stop_win_pct is not None:
+        if not (0.0 < settings.trailing_stop_win_pct <= 100.0):
+            raise ConfigError(
+                f"trailing-stop-win must be between 0 and 100 (got {settings.trailing_stop_win_pct})"
+            )
+
+    # Validate hard loss limits
+    if settings.hard_loss_limit_pct is not None:
+        if not (0.0 < settings.hard_loss_limit_pct <= 100.0):
+            raise ConfigError(
+                f"hard-loss-pct must be between 0 and 100 (got {settings.hard_loss_limit_pct})"
+            )
+    if settings.hard_loss_limit_usd is not None:
+        if settings.hard_loss_limit_usd <= 0.0:
+            raise ConfigError(
+                f"hard-loss-usd must be greater than 0 (got {settings.hard_loss_limit_usd})"
+            )
+
+    # Validate risk percentage
+    if settings.risk_pct is not None:
+        if not (0.0 < settings.risk_pct <= 100.0):
+            raise ConfigError(
+                f"risk-pct must be between 0 and 100 (got {settings.risk_pct})"
+            )
+
+    # Validate minimum balance
+    if settings.min_balance is not None:
+        if settings.min_balance < 0.0:
+            raise ConfigError(
+                f"min-balance must be >= 0 (got {settings.min_balance})"
+            )
+    if settings.min_balance_pct is not None:
+        if not (0.0 < settings.min_balance_pct <= 100.0):
+            raise ConfigError(
+                f"min-balance-pct must be between 0 and 100 (got {settings.min_balance_pct})"
             )

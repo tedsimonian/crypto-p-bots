@@ -15,7 +15,7 @@ BUY = "BUY"
 SELL = "SELL"
 
 
-def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
     client_module = importlib.import_module("py_clob_client.client")
     types_module = importlib.import_module("py_clob_client.clob_types")
     exceptions_module = importlib.import_module("py_clob_client.exceptions")
@@ -23,9 +23,11 @@ def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
         getattr(client_module, "ClobClient"),
         getattr(types_module, "AssetType"),
         getattr(types_module, "BalanceAllowanceParams"),
+        getattr(types_module, "MarketOrderArgs"),
         getattr(types_module, "OpenOrderParams"),
         getattr(types_module, "OrderArgs"),
         getattr(types_module, "OrderType"),
+        getattr(types_module, "PartialCreateOrderOptions"),
         getattr(exceptions_module, "PolyApiException"),
     )
 
@@ -34,11 +36,20 @@ def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     ClobClient,
     AssetType,
     BalanceAllowanceParams,
+    MarketOrderArgs,
     OpenOrderParams,
     OrderArgs,
     OrderType,
+    PartialCreateOrderOptions,
     PolyApiException,
 ) = _load_py_clob_symbols()
+
+def _tick_size_decimals(tick_size: float) -> int:
+    """Return the number of decimal places for a given tick size."""
+    s = f"{tick_size:.10f}".rstrip("0")
+    if "." in s:
+        return len(s.split(".")[1])
+    return 0
 
 
 class OrderManager:
@@ -55,17 +66,17 @@ class OrderManager:
 
         token_id = market.token_id_yes
         price = self._calculate_market_price(token_id=token_id, side=BUY, amount=amount)
-        size = amount / price
 
         response = self._post_fok_order(
             token_id=token_id,
             side=BUY,
             price=price,
-            size=size,
+            amount=amount,
             market=market,
         )
+        size_est = amount / price if price > 0 else 0
         self.console.trade_buy(
-            f"Bought {size:.4f} YES shares betting Bitcoin goes UP at ${price:.4f} each."
+            f"Bought ~{size_est:.2f} YES shares betting Bitcoin goes UP at ${price:.4f} each."
         )
         return response
 
@@ -75,17 +86,17 @@ class OrderManager:
 
         token_id = market.token_id_no
         price = self._calculate_market_price(token_id=token_id, side=BUY, amount=amount)
-        size = amount / price
 
         response = self._post_fok_order(
             token_id=token_id,
             side=BUY,
             price=price,
-            size=size,
+            amount=amount,
             market=market,
         )
+        size_est = amount / price if price > 0 else 0
         self.console.trade_buy(
-            f"Bought {size:.4f} NO shares betting Bitcoin goes DOWN at ${price:.4f} each."
+            f"Bought ~{size_est:.2f} NO shares betting Bitcoin goes DOWN at ${price:.4f} each."
         )
         return response
 
@@ -116,7 +127,7 @@ class OrderManager:
             token_id=position.token_id,
             side=SELL,
             price=price,
-            size=position.size,
+            amount=position.size,
             market=market_info,
         )
         self.console.trade_sell(
@@ -159,9 +170,12 @@ class OrderManager:
                 exc, "check your available balance"
             ) from exc
 
+        # The CLOB API returns USDC in atomic units (6 decimals).
+        # e.g. "19750000" = $19.75.  Divide by 1e6.
+        _USDC_DECIMALS = 1e6
         return BalanceInfo(
-            usdc_balance=self._safe_float(raw_balance.get("balance")),
-            usdc_allowance=self._safe_float(raw_balance.get("allowance")),
+            usdc_balance=self._safe_float(raw_balance.get("balance")) / _USDC_DECIMALS,
+            usdc_allowance=self._safe_float(raw_balance.get("allowance")) / _USDC_DECIMALS,
         )
 
     def get_positions(self, market: MarketInfo) -> list[Position]:
@@ -182,7 +196,8 @@ class OrderManager:
                     exc, "check your open positions"
                 ) from exc
 
-            size = self._safe_float(raw_balance.get("balance"))
+            # Conditional token balance is also in atomic units.
+            size = self._safe_float(raw_balance.get("balance")) / 1e6
             if size <= 0:
                 continue
 
@@ -240,15 +255,39 @@ class OrderManager:
         token_id: str,
         side: str,
         price: float,
-        size: float,
+        amount: float,
         market: MarketInfo,
     ) -> OrderResponse:
+        """Place a FOK (Fill-Or-Kill) market order.
+
+        Uses create_market_order as recommended by Polymarket docs for
+        FOK/FAK orders.  For BUY, *amount* is USDC to spend.  For SELL,
+        *amount* is the number of shares to sell.
+        """
         self._wait_for_rate_limit()
 
-        order_args = OrderArgs(token_id=token_id, price=price, size=size, side=side)
-        signed_order = self.client.create_order(
-            order_args,
-            options={"tick_size": market.tick_size, "neg_risk": market.neg_risk},
+        # Round to Polymarket's decimal precision limits.
+        # BUY: maker (USDC) max 2 decimals, taker (shares) max 4 decimals.
+        tick_decimals = _tick_size_decimals(market.tick_size)
+        rounded_price = round(price, tick_decimals)
+        rounded_amount = round(amount, 2) if side == BUY else round(amount, 4)
+
+        if rounded_amount <= 0:
+            raise TradingError("Order amount too small after rounding.")
+
+        market_order_args = MarketOrderArgs(
+            token_id=token_id,
+            amount=rounded_amount,
+            side=side,
+            order_type=OrderType.FOK,
+            price=rounded_price,
+        )
+        signed_order = self.client.create_market_order(
+            market_order_args,
+            options=PartialCreateOrderOptions(
+                tick_size=str(market.tick_size),
+                neg_risk=market.neg_risk,
+            ),
         )
 
         try:
@@ -256,7 +295,8 @@ class OrderManager:
             return self._to_order_response(raw_response)
         except PolyApiException as exc:
             if exc.status_code is None:
-                duplicate = self._find_matching_open_order(token_id, side, size, price)
+                size_est = rounded_amount / rounded_price if side == BUY else rounded_amount
+                duplicate = self._find_matching_open_order(token_id, side, size_est, rounded_price)
                 if duplicate is not None:
                     return self._to_order_response(
                         duplicate,

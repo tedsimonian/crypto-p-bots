@@ -88,6 +88,138 @@ class PaperTradingEngine:
         """
         return self._execute_buy(market, amount, current_price, side="NO")
 
+    def sell_position(
+        self,
+        market: MarketInfo,
+        position: Position,
+        current_price: float,
+    ) -> OrderResponse:
+        """Simulate selling a position back to the orderbook mid-market.
+
+        Used by trailing stops to exit before market close.
+
+        Args:
+            market: The market the position belongs to.
+            position: The position to sell.
+            current_price: Current token price before slippage (0-1).
+
+        Returns:
+            OrderResponse with simulated sell details.
+        """
+        now = datetime.now()
+        order_id = f"paper-sell-{uuid.uuid4().hex[:12]}"
+
+        # Apply slippage (unfavourable for seller)
+        actual_price = current_price * (1 - _SLIPPAGE_PCT)
+        actual_price = max(actual_price, 0.01)
+
+        # Proceeds = shares * sell price
+        proceeds = position.size * actual_price
+        cost = position.size * position.entry_price
+        pnl = proceeds - cost
+
+        # Credit balance
+        self._balance += proceeds
+        self._resolved_pnls.append(pnl)
+
+        # Remove position
+        side = "YES" if position.direction == "UP" else "NO"
+        pos_key = (market.slug, side)
+        self._positions.pop(pos_key, None)
+
+        # Record trade
+        self._trades.append(
+            Trade(
+                order_id=order_id,
+                market_slug=market.slug,
+                side="SELL",
+                direction=position.direction,
+                size=position.size,
+                price=actual_price,
+                total_cost=proceeds,
+                fee=0.0,
+                timestamp=now,
+                is_paper=True,
+            )
+        )
+        if self._console:
+            verb = "profit" if pnl >= 0 else "loss"
+            self._console.trade_sell(
+                f"[PAPER] Sold {position.size:.0f} {position.direction} shares at "
+                f"{format_usd(actual_price)} ({verb}: {format_usd(pnl)})"
+            )
+
+        return OrderResponse(order_id=order_id, status="FILLED", timestamp=now)
+
+    def sell_partial(
+        self,
+        market: MarketInfo,
+        position: Position,
+        shares_to_sell: float,
+        current_price: float,
+    ) -> OrderResponse:
+        """Sell *shares_to_sell* shares of a position (partial exit).
+
+        If *shares_to_sell* >= position.size, delegates to sell_position().
+        Otherwise reduces the position and credits proceeds.
+        """
+        if shares_to_sell >= position.size:
+            return self.sell_position(market, position, current_price)
+
+        now = datetime.now()
+        order_id = f"paper-sell-{uuid.uuid4().hex[:12]}"
+
+        actual_price = current_price * (1 - _SLIPPAGE_PCT)
+        actual_price = max(actual_price, 0.01)
+
+        proceeds = shares_to_sell * actual_price
+        cost = shares_to_sell * position.entry_price
+        pnl = proceeds - cost
+
+        self._balance += proceeds
+        self._resolved_pnls.append(pnl)
+
+        # Reduce position in-place.
+        remaining = position.size - shares_to_sell
+        side = "YES" if position.direction == "UP" else "NO"
+        pos_key = (market.slug, side)
+        token_id = market.token_id_yes if side == "YES" else market.token_id_no
+        self._positions[pos_key] = Position(
+            token_id=token_id,
+            market_slug=market.slug,
+            side="BUY",
+            size=remaining,
+            entry_price=position.entry_price,
+            current_price=current_price,
+            unrealized_pnl=(current_price - position.entry_price) * remaining,
+            direction=position.direction,
+        )
+
+        self._trades.append(
+            Trade(
+                order_id=order_id,
+                market_slug=market.slug,
+                side="SELL",
+                direction=position.direction,
+                size=shares_to_sell,
+                price=actual_price,
+                total_cost=proceeds,
+                fee=0.0,
+                timestamp=now,
+                is_paper=True,
+            )
+        )
+        if self._console:
+            verb = "profit" if pnl >= 0 else "loss"
+            self._console.trade_sell(
+                f"[PAPER] Sold {shares_to_sell:.0f}/{position.size + shares_to_sell:.0f} "
+                f"{position.direction} shares at {format_usd(actual_price)} "
+                f"({verb}: {format_usd(pnl)})"
+            )
+
+        return OrderResponse(order_id=order_id, status="FILLED", timestamp=now)
+
+
     def resolve_market(self, market: MarketInfo, outcome: str) -> float:
         """Resolve paper positions for a market and return PnL.
 

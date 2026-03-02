@@ -85,35 +85,51 @@ class SignalEngine:
         )
 
     def _momentum_signal(self, indicators: dict[str, float]) -> tuple[float, str]:
+        """Trend-following momentum signal for 5-min binary markets.
+
+        Uses window-based data (BTC position relative to beat price, short/
+        long averages, rate of change).  Higher scores = bullish = BUY_UP.
+        """
         rsi = float(indicators.get("rsi_14", 50.0))
-        ema_9 = float(indicators.get("ema_9", 0.0))
-        ema_21 = float(indicators.get("ema_21", 0.0))
-        close_price = float(indicators.get("close", indicators.get("price", 0.0)))
-        roc_5 = float(indicators.get("roc_5", 0.0))
+        ema_short = float(indicators.get("ema_9", 0.0))
+        ema_long = float(indicators.get("ema_21", 0.0))
+        close_price = float(indicators.get("close", 0.0))
+        roc = float(indicators.get("roc_5", 0.0))
 
-        rsi_component = 0.0
-        if rsi < 30.0:
-            rsi_component = 1.0
-        elif rsi > 70.0:
-            rsi_component = -1.0
-        elif rsi < 45.0:
-            rsi_component = 0.3
-        elif rsi > 55.0:
-            rsi_component = -0.3
+        # Position component: BTC above beat → bullish (trend-following).
+        # rsi_14 is repurposed as a 0-100 window position score.
+        position_component = 0.0
+        if rsi >= 70.0:
+            position_component = 1.0   # well above beat
+        elif rsi >= 55.0:
+            position_component = 0.4   # above beat
+        elif rsi <= 30.0:
+            position_component = -1.0  # well below beat
+        elif rsi <= 45.0:
+            position_component = -0.4  # below beat
 
-        ema_component = 0.0
-        if close_price > ema_9 > ema_21:
-            ema_component = 0.5
-        elif close_price < ema_9 < ema_21:
-            ema_component = -0.5
+        # Trend component: short avg > long avg = accelerating.
+        trend_component = 0.0
+        if close_price > 0 and ema_short > 0 and ema_long > 0:
+            if close_price > ema_short > ema_long:
+                trend_component = 0.5
+            elif close_price < ema_short < ema_long:
+                trend_component = -0.5
+            elif ema_short > ema_long:
+                trend_component = 0.2
+            elif ema_short < ema_long:
+                trend_component = -0.2
 
+        # Rate of change component: strong recent moves.
         roc_component = 0.0
-        if roc_5 > 0.3:
-            roc_component = 0.3
-        elif roc_5 < -0.3:
-            roc_component = -0.3
+        if roc > 0.05:
+            roc_component = min(0.5, roc * 5.0)   # +0.1% → 0.5
+        elif roc < -0.05:
+            roc_component = max(-0.5, roc * 5.0)  # -0.1% → -0.5
 
-        momentum_score = self._clamp(rsi_component + ema_component + roc_component)
+        momentum_score = self._clamp(
+            position_component + trend_component + roc_component
+        )
 
         direction = (
             "upward"
@@ -122,7 +138,10 @@ class SignalEngine:
             if momentum_score < -0.1
             else "flat"
         )
-        note = f"Bitcoin momentum looks {direction} (RSI {rsi:.1f}, ROC {roc_5:+.2f}%)"
+        note = (
+            f"Window momentum {direction} "
+            f"(pos {rsi:.0f}, trend {trend_component:+.1f}, roc {roc:+.2f}%)"
+        )
         return momentum_score, note
 
     def _orderbook_signal(
