@@ -598,7 +598,7 @@ class BTC5MinBot(BaseBot):
                 return
             trade_amount = min(trade_amount, spendable)
 
-        if trade_amount <= 0:
+        if trade_amount < 1.0:
             return
 
         try:
