@@ -61,6 +61,7 @@ class Position:
     entry_price: float
     current_price: float
     unrealized_pnl: float
+    direction: str = ""  # 'UP' or 'DOWN' — which outcome this position bets on
 
     def __post_init__(self):
         """Validate position fields."""
@@ -75,8 +76,10 @@ class Trade:
     order_id: str
     market_slug: str
     side: str  # 'BUY' or 'SELL'
+    direction: str  # 'UP' or 'DOWN' — which outcome this trade bets on
     size: float
     price: float
+    total_cost: float  # original USDC amount spent on this trade
     fee: float
     timestamp: datetime
     is_paper: bool

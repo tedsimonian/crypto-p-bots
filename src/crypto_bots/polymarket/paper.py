@@ -252,6 +252,7 @@ class PaperTradingEngine:
             total_cost = (existing.size * existing.entry_price) + amount
             new_size = existing.size + size
             avg_price = total_cost / new_size
+            direction = "UP" if side == "YES" else "DOWN"
             self._positions[pos_key] = Position(
                 token_id=token_id,
                 market_slug=market.slug,
@@ -260,8 +261,10 @@ class PaperTradingEngine:
                 entry_price=avg_price,
                 current_price=actual_price,
                 unrealized_pnl=(1.0 - avg_price) * new_size,
+                direction=direction,
             )
         else:
+            direction = "UP" if side == "YES" else "DOWN"
             self._positions[pos_key] = Position(
                 token_id=token_id,
                 market_slug=market.slug,
@@ -270,6 +273,7 @@ class PaperTradingEngine:
                 entry_price=actual_price,
                 current_price=actual_price,
                 unrealized_pnl=(1.0 - actual_price) * size,
+                direction=direction,
             )
 
         # Record trade
@@ -278,16 +282,15 @@ class PaperTradingEngine:
                 order_id=order_id,
                 market_slug=market.slug,
                 side="BUY",
+                direction=direction,
                 size=size,
                 price=actual_price,
+                total_cost=amount,
                 fee=0.0,
                 timestamp=now,
                 is_paper=True,
             )
         )
-
-        # Console output
-        direction = "UP" if side == "YES" else "DOWN"
         if self._console:
             self._console.trade_buy(
                 f"[PAPER] Bought {size:.0f} shares betting Bitcoin goes "
