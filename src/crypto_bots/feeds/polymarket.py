@@ -79,6 +79,10 @@ class PolymarketFeed:
         self._last_trade_size: float = 0.0
         self._last_price_update: float = 0.0  # monotonic timestamp of last price event
 
+        # Re-subscribe failure tracking — force reconnect after N failures
+        self._resubscribe_failures: int = 0
+        self._msg_count: int = 0  # total WS messages received (diagnostic)
+
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
@@ -108,8 +112,8 @@ class PolymarketFeed:
 
         # Dynamic re-subscription if already connected
         if self._ws is not None and self._ws.sock and self._ws.sock.connected:
-            if old_yes or old_no:
-                self._send_unsubscribe([old_yes, old_no])
+            # No explicit unsubscribe — Polymarket CLOB WS does not support it.
+            # New subscribe implicitly replaces previous subscriptions.
             self._send_subscribe([token_id_yes, token_id_no])
             self._subscribe_pending = False
             self._subscribe_sent_at = time.monotonic()
@@ -144,8 +148,8 @@ class PolymarketFeed:
         self._subscribe_pending = False
         self._subscribe_sent_at = 0.0
 
-        if self._ws is not None and self._ws.sock and self._ws.sock.connected:
-            self._send_unsubscribe(asset_ids)
+        # No explicit unsubscribe sent — Polymarket CLOB WS does not support it.
+        # (Sending {"operation": "unsubscribe"} causes "INVALID OPERATION" and corrupts the session.)
 
     def ensure_subscribed(self) -> bool:
         """Verify the WS subscription is active; retry if pending or stale.
@@ -184,15 +188,41 @@ class PolymarketFeed:
             elapsed = time.monotonic() - self._subscribe_sent_at
             age = self.price_data_age()
             if elapsed > 10.0 and age > 10.0:
+                self._resubscribe_failures += 1
+                if self._resubscribe_failures >= 2:
+                    logger.warning(
+                        "Subscription dead after re-subscribe attempt — "
+                        "forcing full WS reconnect"
+                    )
+                    self._resubscribe_failures = 0
+                    self.force_reconnect()
+                    return False
                 logger.warning(
-                    "No price data %0.fs after subscribe — re-subscribing",
+                    "No price data %0.fs after subscribe — re-subscribing "
+                    "(attempt %d, reconnect on next failure)",
                     elapsed,
+                    self._resubscribe_failures,
                 )
                 self._send_subscribe([yes_id, no_id])
                 self._subscribe_sent_at = time.monotonic()
                 return False
 
         return True
+
+    def force_reconnect(self) -> None:
+        """Force a WebSocket reconnect by closing the current connection.
+
+        The ``_run_ws`` reconnect loop will automatically re-establish
+        the connection and ``_on_open`` will re-subscribe to current tokens.
+        """
+        logger.warning("Forcing Polymarket WS reconnect to recover stale connection")
+        self._subscribe_pending = True  # so _on_open re-subscribes
+        self._resubscribe_failures = 0
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
 
     def get_subscribed_tokens(self) -> tuple[str, str]:
         """Return the currently subscribed (token_id_yes, token_id_no)."""
@@ -347,11 +377,13 @@ class PolymarketFeed:
         self._ping_thread.start()
 
     def _on_message(self, ws: websocket.WebSocketApp, message: str) -> None:
+        self._msg_count += 1
         if message == "PONG":
             return
         try:
             data = json.loads(message)
         except json.JSONDecodeError:
+            logger.warning("WS received non-JSON message: %s", message[:200])
             return
         # The server sometimes sends an array of events.
         if isinstance(data, list):
@@ -364,6 +396,7 @@ class PolymarketFeed:
     def _dispatch_event(self, data: dict[str, Any]) -> None:
         """Route a single event dict to the correct handler."""
         event_type = data.get("event_type", "")
+        asset_id = data.get("asset_id", "")
         if event_type == "best_bid_ask":
             self._handle_best_bid_ask(data)
         elif event_type == "book":
@@ -372,6 +405,14 @@ class PolymarketFeed:
             self._handle_price_change(data)
         elif event_type == "last_trade_price":
             self._handle_last_trade(data)
+        else:
+            # Log unhandled event types when we have no price data yet
+            # (helps diagnose why subscriptions appear dead).
+            if self._last_price_update <= 0:
+                logger.warning(
+                    "WS unhandled event_type=%r asset=%s (msgs=%d)",
+                    event_type, asset_id[:16], self._msg_count,
+                )
     def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
             self._rate_limited = True
@@ -416,20 +457,12 @@ class PolymarketFeed:
             logger.warning("Failed to send subscribe: %s", exc)
 
     def _send_unsubscribe(self, asset_ids: list[str]) -> None:
-        asset_ids = [i for i in asset_ids if i]
-        if not asset_ids:
-            return
-        msg = json.dumps(
-            {
-                "assets_ids": asset_ids,
-                "operation": "unsubscribe",
-            }
-        )
-        try:
-            if self._ws is not None:
-                self._ws.send(msg)
-        except Exception:
-            pass
+        # Polymarket CLOB WS does not support explicit unsubscribe.
+        # Sending {"assets_ids": [...], "operation": "unsubscribe"} causes a
+        # plain-text "INVALID OPERATION" response which corrupts the session —
+        # subsequent subscribes are silently ignored until a full reconnect.
+        # New subscribe messages implicitly replace previous subscriptions.
+        pass
 
     # ------------------------------------------------------------------ #
     # Message handlers
@@ -444,10 +477,12 @@ class PolymarketFeed:
                 self._best_bid_yes = best_bid
                 self._best_ask_yes = best_ask
                 self._last_price_update = time.monotonic()
+                self._resubscribe_failures = 0
             elif asset_id == self._token_id_no:
                 self._best_bid_no = best_bid
                 self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
+                self._resubscribe_failures = 0
 
     def _handle_book(self, data: dict[str, Any]) -> None:
         asset_id = data.get("asset_id", "")
@@ -469,12 +504,14 @@ class PolymarketFeed:
                 if best_ask > 0:
                     self._best_ask_yes = best_ask
                 self._last_price_update = time.monotonic()
+                self._resubscribe_failures = 0
             elif asset_id == self._token_id_no:
                 if best_bid > 0:
                     self._best_bid_no = best_bid
                 if best_ask > 0:
                     self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
+                self._resubscribe_failures = 0
 
     def _handle_price_change(self, data: dict[str, Any]) -> None:
         changes = data.get("price_changes", [])

@@ -223,8 +223,8 @@ class BTC5MinBot(BaseBot):
             if self._market_is_closed(self.current_market):
                 return  # exit Live context, outer loop resolves
 
-                # Verify WS subscription matches current market tokens
-                self._ensure_ws_subscription()
+            # Verify WS subscription matches current market tokens
+            self._ensure_ws_subscription()
 
             try:
                 if self._seconds_remaining(self.current_market) < 30:
@@ -1420,6 +1420,22 @@ class BTC5MinBot(BaseBot):
         # 4fps reads, with these values as the fallback.
         up_price = self.last_market_odds.get("up_probability", 0.0)
         down_price = self.last_market_odds.get("down_probability", 0.0)
+
+        # --- Debug: log UP/DN price sources to diagnose stale status line ---
+        if self.polymarket_feed is not None:
+            _ws_age = self.polymarket_feed.price_data_age()
+            _ws_up = self.polymarket_feed.get_up_price()
+            _ws_dn = self.polymarket_feed.get_down_price()
+            _sub_yes, _sub_no = self.polymarket_feed.get_subscribed_tokens()
+            _mkt_yes = self.current_market.token_id_yes[:12] if self.current_market else 'none'
+            _mkt_no = self.current_market.token_id_no[:12] if self.current_market else 'none'
+            self.console.info(
+                f"UP/DN debug — WS: up={_ws_up:.4f} dn={_ws_dn:.4f} age={_ws_age:.1f}s | "
+                f"REST: up={up_price:.4f} dn={down_price:.4f} | "
+                f"sub=({_sub_yes[:12]}…/{_sub_no[:12]}…) "
+                f"mkt=({_mkt_yes}…/{_mkt_no}…) "
+                f"match={'YES' if _sub_yes[:12] == _mkt_yes else 'NO'}"
+            )
 
         positions = []
         if self.current_market is not None:

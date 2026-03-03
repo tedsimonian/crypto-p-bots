@@ -15,6 +15,10 @@ BUY = "BUY"
 SELL = "SELL"
 
 
+# Positions smaller than this are unsellable dust remainders from rounding.
+# Polymarket rejects orders for amounts this small ("invalid amounts").
+_MIN_POSITION_SIZE = 0.01
+
 def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
     client_module = importlib.import_module("py_clob_client.client")
     types_module = importlib.import_module("py_clob_client.clob_types")
@@ -244,8 +248,8 @@ class OrderManager:
 
             # Conditional token balance is also in atomic units.
             size = self._safe_float(raw_balance.get("balance")) / 1e6
-            if size <= 0:
-                continue
+            if size < _MIN_POSITION_SIZE:
+                continue  # dust remainder — too small to sell
 
             current_price = self._safe_float(
                 self.client.get_price(token_id, SELL).get("price", 0.0)
