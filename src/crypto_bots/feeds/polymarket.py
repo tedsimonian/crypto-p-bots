@@ -54,6 +54,7 @@ class PolymarketFeed:
         self._stop_event = threading.Event()
         self._reconnect_count: int = 0
         self._rate_limited: bool = False
+        self._initial_subscribe_sent: bool = False  # track if first subscribe done
         # Token IDs for the current market
         self._token_id_yes: str = ""
         self._token_id_no: str = ""
@@ -112,8 +113,11 @@ class PolymarketFeed:
 
         # Dynamic re-subscription if already connected
         if self._ws is not None and self._ws.sock and self._ws.sock.connected:
-            # No explicit unsubscribe — Polymarket CLOB WS does not support it.
-            # New subscribe implicitly replaces previous subscriptions.
+            # Unsubscribe from old tokens first (if any)
+            old_ids = [i for i in [old_yes, old_no] if i]
+            if old_ids:
+                self._send_unsubscribe(old_ids)
+            # Subscribe to new tokens using the correct format
             self._send_subscribe([token_id_yes, token_id_no])
             self._subscribe_pending = False
             self._subscribe_sent_at = time.monotonic()
@@ -133,6 +137,16 @@ class PolymarketFeed:
         subscribing to a new one.  Unlike ``subscribe()``, this does NOT
         send a follow-up subscribe message for empty token IDs.
         """
+        # Send unsubscribe over WS if connected
+        ws_up = (
+            self._ws is not None
+            and self._ws.sock is not None
+            and self._ws.sock.connected
+        )
+        valid_ids = [i for i in asset_ids if i]
+        if ws_up and valid_ids:
+            self._send_unsubscribe(valid_ids)
+
         with self._lock:
             self._token_id_yes = ""
             self._token_id_no = ""
@@ -147,9 +161,6 @@ class PolymarketFeed:
 
         self._subscribe_pending = False
         self._subscribe_sent_at = 0.0
-
-        # No explicit unsubscribe sent — Polymarket CLOB WS does not support it.
-        # (Sending {"operation": "unsubscribe"} causes "INVALID OPERATION" and corrupts the session.)
 
     def ensure_subscribed(self) -> bool:
         """Verify the WS subscription is active; retry if pending or stale.
@@ -217,6 +228,7 @@ class PolymarketFeed:
         """
         logger.warning("Forcing Polymarket WS reconnect to recover stale connection")
         self._subscribe_pending = True  # so _on_open re-subscribes
+        self._initial_subscribe_sent = False  # reset for fresh connection
         self._resubscribe_failures = 0
         if self._ws is not None:
             try:
@@ -364,6 +376,7 @@ class PolymarketFeed:
 
     def _on_open(self, ws: websocket.WebSocketApp) -> None:
         logger.info("Polymarket WS connected")
+        self._initial_subscribe_sent = False  # fresh connection
         ids = [self._token_id_yes, self._token_id_no]
         ids = [i for i in ids if i]
         if ids:
@@ -405,8 +418,15 @@ class PolymarketFeed:
             self._handle_price_change(data)
         elif event_type == "last_trade_price":
             self._handle_last_trade(data)
+        elif event_type in ("new_market", "market_resolved"):
+            # Global broadcast events (not specific to our subscription).
+            # Only log at debug level to avoid flooding.
+            logger.debug(
+                "WS global event %s (msgs=%d)",
+                event_type, self._msg_count,
+            )
         else:
-            # Log unhandled event types when we have no price data yet
+            # Log truly unhandled event types when we have no price data yet
             # (helps diagnose why subscriptions appear dead).
             if self._last_price_update <= 0:
                 logger.warning(
@@ -442,13 +462,27 @@ class PolymarketFeed:
     # ------------------------------------------------------------------ #
 
     def _send_subscribe(self, asset_ids: list[str]) -> None:
-        msg = json.dumps(
-            {
+        """Send a subscribe message using the correct format.
+
+        - First subscribe on a fresh connection: initial format with
+          ``type: market`` and ``custom_feature_enabled``.
+        - Subsequent subscribes (market rotation): update format with
+          ``operation: subscribe``.
+        """
+        if not self._initial_subscribe_sent:
+            # Initial subscription on fresh connection
+            msg = json.dumps({
                 "assets_ids": asset_ids,
                 "type": "market",
                 "custom_feature_enabled": True,
-            }
-        )
+            })
+            self._initial_subscribe_sent = True
+        else:
+            # Dynamic subscription update on existing connection
+            msg = json.dumps({
+                "operation": "subscribe",
+                "assets_ids": asset_ids,
+            })
         try:
             if self._ws is not None:
                 self._ws.send(msg)
@@ -457,12 +491,23 @@ class PolymarketFeed:
             logger.warning("Failed to send subscribe: %s", exc)
 
     def _send_unsubscribe(self, asset_ids: list[str]) -> None:
-        # Polymarket CLOB WS does not support explicit unsubscribe.
-        # Sending {"assets_ids": [...], "operation": "unsubscribe"} causes a
-        # plain-text "INVALID OPERATION" response which corrupts the session —
-        # subsequent subscribes are silently ignored until a full reconnect.
-        # New subscribe messages implicitly replace previous subscriptions.
-        pass
+        """Send an unsubscribe message for the given asset IDs.
+
+        Uses the update subscription format per the Polymarket AsyncAPI spec:
+        ``{"operation": "unsubscribe", "assets_ids": [...]}``
+        """
+        if not asset_ids:
+            return
+        msg = json.dumps({
+            "operation": "unsubscribe",
+            "assets_ids": asset_ids,
+        })
+        try:
+            if self._ws is not None:
+                self._ws.send(msg)
+                logger.info("Unsubscribed from assets: %s", [a[:16] for a in asset_ids])
+        except Exception as exc:
+            logger.warning("Failed to send unsubscribe: %s", exc)
 
     # ------------------------------------------------------------------ #
     # Message handlers
