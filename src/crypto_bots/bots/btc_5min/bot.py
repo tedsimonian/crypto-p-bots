@@ -1457,7 +1457,7 @@ class BTC5MinBot(BaseBot):
                     (t.price * t.size) - t.total_cost for t in sell_trades
                 )
                 wins = sum(1 for t in sell_trades if (t.price * t.size) > t.total_cost)
-                win_rate = (wins / len(sell_trades)) * 100.0
+                win_rate = wins / len(sell_trades)
 
         # Filter trades to the current market for the dashboard display.
         # PnL and win_rate above remain cumulative (session-wide) by design.
@@ -1594,6 +1594,9 @@ class BTC5MinBot(BaseBot):
             "polymarket_feed": self.polymarket_feed,
             "crypto_feed": self.crypto_feed,
             "binance_feed": self.feed,
+            # Strategy + orderbook state for 4fps live signal recomputation
+            "strategy": self.strategy,
+            "last_orderbook_metrics": self.last_orderbook_metrics,
             "config": {
                 "paper_mode": self.settings.paper_mode,
                 "trade_amount": self.settings.trade_amount,

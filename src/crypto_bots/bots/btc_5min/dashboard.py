@@ -144,7 +144,7 @@ class DynamicStatusLine:
 
         # ── Row 3: signals ──
         text.append("\n")
-        signals: list[Dict[str, Any]] = s.get("signals", [])
+        signals = self._live_signals(now)
         if signals:
             for i, sig in enumerate(signals):
                 if i > 0:
@@ -181,6 +181,102 @@ class DynamicStatusLine:
         m, sec = divmod(seconds, 60)
         return f"{sec}s left" if m == 0 else f"{m}m {sec:02d}s left"
 
+    def _live_signals(self, now: datetime) -> list[Dict[str, Any]]:
+        """Recompute signal values from live feed data at 4fps render time.
+
+        Falls back to the snapshot from the last bot tick when the strategy
+        object or BTC price data is unavailable.
+        """
+        s = self._s
+        strategy = s.get("strategy")
+        snapshot_signals: list[Dict[str, Any]] = s.get("signals", [])
+
+        # Only compute live signals when the bot is actively computing them.
+        # Before the first tick, snapshot_signals is empty → show "waiting".
+        if strategy is None or not snapshot_signals:
+            return snapshot_signals
+
+        # Build indicators from live BTC data
+        crypto_feed = s.get("crypto_feed")
+        binance_feed = s.get("binance_feed")
+        btc = 0.0
+        if crypto_feed is not None and getattr(crypto_feed, "has_data", False):
+            btc = crypto_feed.get_current_price()
+        if btc == 0.0 and binance_feed is not None:
+            btc = binance_feed.get_current_price()
+        if btc <= 0:
+            return snapshot_signals
+
+        indicators: Dict[str, float] = {
+            "rsi_14": 50.0,
+            "ema_9": 0.0,
+            "ema_21": 0.0,
+            "roc_5": 0.0,
+            "close": btc,
+        }
+
+        entry_price = s.get("entry_price")
+        if entry_price and entry_price > 0:
+            pct_from_beat = ((btc - entry_price) / entry_price) * 100.0
+            indicators["rsi_14"] = max(0.0, min(100.0, 50.0 + pct_from_beat * 500.0))
+
+        if crypto_feed is not None and getattr(crypto_feed, "has_data", False):
+            short_avg = crypto_feed.get_price_average(30.0)
+            long_avg = crypto_feed.get_price_average(120.0)
+            if short_avg > 0:
+                indicators["ema_9"] = short_avg
+            if long_avg > 0:
+                indicators["ema_21"] = long_avg
+            indicators["roc_5"] = crypto_feed.get_price_change_pct(60.0)
+
+        # Market odds from live WebSocket feed
+        poly_feed = s.get("polymarket_feed")
+        ws_fresh = (
+            poly_feed is not None
+            and hasattr(poly_feed, "price_data_age")
+            and poly_feed.price_data_age() < 15.0
+        )
+        if ws_fresh and poly_feed is not None:
+            up_p = poly_feed.get_up_price()
+        else:
+            up_p = s.get("up_price", 0.5)
+        if up_p <= 0:
+            up_p = 0.5
+        market_odds = {
+            "up_probability": up_p,
+            "down_probability": 1.0 - up_p,
+        }
+
+        # Time remaining from market end time
+        end = s.get("market_end_time")
+        if end is not None:
+            time_remaining = max(0, int((end - now).total_seconds()))
+        else:
+            time_remaining = 300
+
+        # Orderbook metrics from last tick (best available between ticks)
+        orderbook_metrics = s.get("last_orderbook_metrics", {
+            "imbalance": 0.5,
+            "spread": 0.0,
+            "midpoint": 0.5,
+            "bid_depth": 0.0,
+            "ask_depth": 0.0,
+            "pressure_ratio": 1.0,
+        })
+
+        try:
+            decision = strategy.evaluate(
+                indicators=indicators,
+                orderbook_metrics=orderbook_metrics,
+                market_odds=market_odds,
+                time_remaining_seconds=time_remaining,
+            )
+            return [
+                {"name": sig.name, "value": sig.value, "confidence": sig.confidence}
+                for sig in decision.signals
+            ]
+        except Exception:
+            return snapshot_signals
 
 class DynamicCommandInput:
     """Command input bar rendered on every Rich Live frame.
@@ -209,6 +305,69 @@ class DynamicCommandInput:
         text.append("\u2588", style="bold white")  # block cursor
 
         yield from text.__rich_console__(console, options)
+
+
+class DynamicPositionsTable:
+    """Positions table that recomputes PnL at 4fps using live feed prices."""
+
+    def __init__(self, state: Dict[str, Any]) -> None:
+        self._s = state
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        positions = self._s.get("positions", [])
+
+        # Get live UP/DN prices from WebSocket feed
+        poly_feed = self._s.get("polymarket_feed")
+        live_up = 0.0
+        live_dn = 0.0
+        if (
+            poly_feed is not None
+            and hasattr(poly_feed, "price_data_age")
+            and poly_feed.price_data_age() < 15.0
+        ):
+            live_up = poly_feed.get_up_price()
+            live_dn = poly_feed.get_down_price()
+        if live_up == 0.0:
+            live_up = self._s.get("up_price", 0.0)
+        if live_dn == 0.0:
+            live_dn = self._s.get("down_price", 0.0)
+
+        tbl = Table(
+            show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
+        )
+        tbl.add_column("#", style="dim", width=3)
+        tbl.add_column("Dir", style="cyan", width=4)
+        tbl.add_column("Shares", justify="right")
+        tbl.add_column("Cost", justify="right")
+        tbl.add_column("PnL", justify="right")
+
+        if not positions:
+            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
+        else:
+            for idx, pos in enumerate(positions, 1):
+                d = pos.direction if pos.direction else "\u2014"
+                dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
+                # Use live price to compute real-time PnL
+                if d == "UP" and live_up > 0:
+                    current_price = live_up
+                elif d == "DOWN" and live_dn > 0:
+                    current_price = live_dn
+                else:
+                    current_price = pos.current_price
+                pnl = (current_price - pos.entry_price) * pos.size
+
+                tbl.add_row(
+                    str(idx),
+                    Text(d, style=f"bold {dc}"),
+                    f"{pos.size:.1f}",
+                    format_usd(pos.size * pos.entry_price),
+                    Text(format_usd(pnl), style="green" if pnl >= 0 else "red"),
+                )
+
+        yield from tbl.__rich_console__(console, options)
+
 
 # -----------------------------------------------------------------------
 # Dashboard
@@ -297,33 +456,10 @@ class BotDashboard:
     # ------------------------------------------------------------------ #
 
     def _render_positions(self, state: Dict[str, Any]) -> Panel:
-        positions = state.get("positions", [])
-
-        tbl = Table(
-            show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
+        return Panel(
+            DynamicPositionsTable(state),
+            title="[bold cyan]Positions[/bold cyan]",
         )
-        tbl.add_column("#", style="dim", width=3)
-        tbl.add_column("Dir", style="cyan", width=4)
-        tbl.add_column("Shares", justify="right")
-        tbl.add_column("Cost", justify="right")
-        tbl.add_column("PnL", justify="right")
-
-        if not positions:
-            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
-        else:
-            for idx, pos in enumerate(positions, 1):
-                d = pos.direction if pos.direction else "\u2014"
-                dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
-                pnl = pos.unrealized_pnl
-                tbl.add_row(
-                    str(idx),
-                    Text(d, style=f"bold {dc}"),
-                    f"{pos.size:.1f}",
-                    format_usd(pos.size * pos.entry_price),
-                    Text(format_usd(pnl), style="green" if pnl >= 0 else "red"),
-                )
-
-        return Panel(tbl, title="[bold cyan]Positions[/bold cyan]")
 
     # ------------------------------------------------------------------ #
     # Trades (compact — last 5)
