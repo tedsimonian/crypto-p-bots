@@ -25,6 +25,7 @@ from crypto_bots.polymarket.auth import PolymarketAuth
 from crypto_bots.polymarket.markets import MarketDiscovery
 from crypto_bots.polymarket.paper import PaperTradingEngine
 from crypto_bots.polymarket.trading import HeartbeatManager, OrderManager
+from crypto_bots.bots.btc_5min.commands import CommandExecutor, CommandInput
 from crypto_bots.core.rate_limiter import ORDER_LIMITER
 from crypto_bots.core.console import format_usd
 
@@ -80,6 +81,11 @@ class BTC5MinBot(BaseBot):
         self._starting_balance: float = 0.0
         self._peak_balance: float = 0.0  # high-water mark for min_balance_pct
         self._hard_loss_triggered: str = ""  # reason or empty
+        self._last_known_balance: float = 0.0  # cached for API failure fallback
+
+        # Interactive command system
+        self.command_input: CommandInput | None = None
+        self.command_executor: CommandExecutor | None = None
 
     def setup(self) -> None:
         # Check internet connectivity before proceeding
@@ -109,6 +115,7 @@ class BTC5MinBot(BaseBot):
             else 0.0
         )
         self._peak_balance = self._starting_balance
+        self._last_known_balance = self._starting_balance  # seed cache for API failure fallback
 
         self.feed = BinanceFeed(symbol="BTCUSDT", interval="1m")
         self.indicator_engine = IndicatorEngine(console=self.console)
@@ -130,6 +137,18 @@ class BTC5MinBot(BaseBot):
         self.crypto_feed = CryptoPriceFeed(symbol="btcusdt")
         self.crypto_feed.start()
         self.console.info("Connected to real-time Bitcoin price feed")
+
+        # Interactive command system
+        self.command_input = CommandInput()
+        self.command_executor = CommandExecutor(
+            settings=self.settings,
+            console=self.console,
+            get_positions=self._cmd_get_positions,
+            close_position=self._cmd_close_position,
+            close_all_positions=self._cmd_close_all_positions,
+            request_shutdown=lambda: self._shutdown_event.set(),
+        )
+        self.command_input.start()
 
     def run_loop(self) -> None:
         if self.market_discovery is None:
@@ -248,6 +267,7 @@ class BTC5MinBot(BaseBot):
 
                 self._maybe_place_trade(self.current_market, self.last_decision)
 
+                self._poll_commands()
                 self._update_dashboard(live)
             except Exception as exc:
                 self.console.warning(f"Trading loop error (will retry): {exc}")
@@ -258,7 +278,55 @@ class BTC5MinBot(BaseBot):
 
             time.sleep(self.settings.poll_interval)
 
+    # ------------------------------------------------------------------
+    # Interactive command callbacks
+    # ------------------------------------------------------------------
+
+    def _cmd_get_positions(self) -> list["Position"]:
+        """Return current positions (used by command executor)."""
+        if self.current_market is None:
+            return []
+        return self._positions_for_market(self.current_market)
+
+    def _cmd_close_position(self, position: "Position") -> None:
+        """Close a single position (used by command executor)."""
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            if self.current_market is None:
+                return
+            price = (
+                self.last_market_odds.get("up_probability", 0.5)
+                if position.direction == "UP"
+                else self.last_market_odds.get("down_probability", 0.5)
+            )
+            self.execution_engine.sell_position(
+                self.current_market, position, price
+            )
+        elif isinstance(self.execution_engine, OrderManager):
+            self.execution_engine.sell_position(position)
+
+    def _cmd_close_all_positions(self) -> None:
+        """Close all open positions (used by command executor)."""
+        positions = self._cmd_get_positions()
+        for pos in positions:
+            try:
+                self._cmd_close_position(pos)
+            except Exception as exc:
+                self.console.warning(f"Failed to close {pos.direction} position: {exc}")
+
+    def _poll_commands(self) -> None:
+        """Poll for user commands and execute them."""
+        if self.command_input is None or self.command_executor is None:
+            return
+        cmd = self.command_input.poll()
+        if cmd is not None:
+            self.console.info(f"> {cmd}")
+            self.command_executor.execute(cmd)
+
     def shutdown(self) -> None:
+        # Restore terminal before anything else so error messages render correctly.
+        if self.command_input is not None:
+            self.command_input.stop()
+
         if isinstance(self.execution_engine, OrderManager):
             try:
                 self.execution_engine.cancel_all_orders()
@@ -580,14 +648,14 @@ class BTC5MinBot(BaseBot):
         # Determine base trade amount: dynamic (X% rule) or fixed.
         current_balance = self._get_current_balance()
         if self.settings.risk_pct is not None and current_balance > 0:
-            base_amount = current_balance * self.settings.risk_pct / 100.0
+            base_amount = max(current_balance * self.settings.risk_pct / 100.0, 1.0)
         else:
             base_amount = self.settings.trade_amount
 
         # Variable sizing: scale by signal confidence (25%-100% of base).
         confidence = min(1.0, abs(decision.edge) / max(self.settings.min_edge, 0.01))
         size_scale = 0.25 + 0.75 * confidence
-        trade_amount = min(base_amount * size_scale, max_new_amount)
+        trade_amount = max(min(base_amount * size_scale, max_new_amount), 1.0)
 
         # If a min-balance floor is active, never spend more than what
         # keeps us above the floor.
@@ -599,6 +667,15 @@ class BTC5MinBot(BaseBot):
             trade_amount = min(trade_amount, spendable)
 
         if trade_amount < 1.0:
+            risk_info = (
+                f"risk {self.settings.risk_pct}%"
+                if self.settings.risk_pct is not None
+                else f"fixed ${self.settings.trade_amount:.2f}"
+            )
+            self.console.warning(
+                f"Trade amount ${trade_amount:.2f} is below $1.00 minimum "
+                f"(balance ${current_balance:.2f}, {risk_info})"
+            )
             return
 
         try:
@@ -610,12 +687,12 @@ class BTC5MinBot(BaseBot):
         except Exception as exc:
             self.order_failures_for_market += 1
             self.console.warning(
-                f"Trade attempt failed ({self.order_failures_for_market}/2): {exc}"
+                f"Trade attempt failed ({self.order_failures_for_market}/{self.settings.max_order_failures}): {exc}"
             )
-            if self.order_failures_for_market >= 2:
+            if self.order_failures_for_market >= self.settings.max_order_failures:
                 self.skip_current_market = True
                 self.console.warning(
-                    "Skipping this market after two failed order attempts"
+                    f"Skipping this market after {self.settings.max_order_failures} failed order attempts"
                 )
 
     def _place_buy_up(self, market: MarketInfo, amount: float) -> None:
@@ -928,15 +1005,22 @@ class BTC5MinBot(BaseBot):
             trades = self.execution_engine.get_trade_history()
             total_pnl = self.execution_engine.get_total_pnl()
             win_rate = self.execution_engine.get_win_rate()
+        elif isinstance(self.execution_engine, OrderManager):
+            trades = self.execution_engine.get_trade_history()
+            # Calculate PnL and win rate from recorded live trades.
+            sell_trades = [t for t in trades if t.side == "SELL"]
+            if sell_trades:
+                total_pnl = sum(
+                    (t.price * t.size) - t.total_cost for t in sell_trades
+                )
+                wins = sum(1 for t in sell_trades if (t.price * t.size) > t.total_cost)
+                win_rate = (wins / len(sell_trades)) * 100.0
 
+        # Use cached balance helper for live mode (handles API failures gracefully).
         if isinstance(self.execution_engine, PaperTradingEngine):
             balance = self.execution_engine.get_balance().usdc_balance
         elif isinstance(self.execution_engine, OrderManager):
-            try:
-                balance = self.execution_engine.get_balance().usdc_balance
-            except Exception as exc:
-                self.console.warning(f"Could not fetch live balance: {exc}")
-                balance = 0.0
+            balance = self._get_current_balance()
         else:
             balance = 0.0
 
@@ -1075,6 +1159,11 @@ class BTC5MinBot(BaseBot):
                 "min_balance_pct": self.settings.min_balance_pct,
                 "peak_balance": self._peak_balance,
             },
+            "command_buffer": (
+                self.command_input.get_buffer()
+                if self.command_input is not None
+                else ""
+            ),
         }
 
     def _update_dashboard(self, live: Live) -> None:
@@ -1166,13 +1255,27 @@ class BTC5MinBot(BaseBot):
     # ------------------------------------------------------------------
 
     def _get_current_balance(self) -> float:
-        """Return the current account balance (paper or live)."""
+        """Return the current account balance (paper or live).
+
+        Caches the last successful balance so transient API failures
+        don't return $0.00 and trigger false min-balance shutdowns.
+        """
         if isinstance(self.execution_engine, PaperTradingEngine):
-            return self.execution_engine.get_balance().usdc_balance
+            balance = self.execution_engine.get_balance().usdc_balance
+            self._last_known_balance = balance
+            return balance
         if isinstance(self.execution_engine, OrderManager):
             try:
-                return self.execution_engine.get_balance().usdc_balance
+                balance = self.execution_engine.get_balance().usdc_balance
+                self._last_known_balance = balance
+                return balance
             except Exception:
+                if self._last_known_balance > 0:
+                    self.console.warning(
+                        f"Balance API failed, using last known: "
+                        f"${self._last_known_balance:,.2f}"
+                    )
+                    return self._last_known_balance
                 return 0.0
         return 0.0
 

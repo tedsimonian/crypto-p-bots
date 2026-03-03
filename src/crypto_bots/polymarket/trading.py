@@ -7,7 +7,7 @@ from typing import Any
 
 from crypto_bots.core.console import BotConsole
 from crypto_bots.core.exceptions import TradingError
-from crypto_bots.core.models import BalanceInfo, MarketInfo, OrderResponse, Position
+from crypto_bots.core.models import BalanceInfo, MarketInfo, OrderResponse, Position, Trade
 from crypto_bots.core.rate_limiter import ORDER_LIMITER, RateLimiter
 
 
@@ -59,6 +59,7 @@ class OrderManager:
         self.client = client
         self.console = console
         self.rate_limiter = rate_limiter if rate_limiter is not None else ORDER_LIMITER
+        self._trades: list[Trade] = []
 
     def buy_up(self, market: MarketInfo, amount: float) -> OrderResponse:
         if amount <= 0:
@@ -75,6 +76,18 @@ class OrderManager:
             market=market,
         )
         size_est = amount / price if price > 0 else 0
+        self._trades.append(Trade(
+            order_id=response.order_id,
+            market_slug=market.question,
+            side=BUY,
+            direction="UP",
+            size=size_est,
+            price=price,
+            total_cost=amount,
+            fee=0.0,
+            timestamp=datetime.now(tz=timezone.utc),
+            is_paper=False,
+        ))
         self.console.trade_buy(
             f"Bought ~{size_est:.2f} YES shares betting Bitcoin goes UP at ${price:.4f} each."
         )
@@ -95,6 +108,18 @@ class OrderManager:
             market=market,
         )
         size_est = amount / price if price > 0 else 0
+        self._trades.append(Trade(
+            order_id=response.order_id,
+            market_slug=market.question,
+            side=BUY,
+            direction="DOWN",
+            size=size_est,
+            price=price,
+            total_cost=amount,
+            fee=0.0,
+            timestamp=datetime.now(tz=timezone.utc),
+            is_paper=False,
+        ))
         self.console.trade_buy(
             f"Bought ~{size_est:.2f} NO shares betting Bitcoin goes DOWN at ${price:.4f} each."
         )
@@ -130,10 +155,28 @@ class OrderManager:
             amount=position.size,
             market=market_info,
         )
+        # Record the sell trade so it appears in trade history.
+        cost_basis = position.size * position.entry_price
+        self._trades.append(Trade(
+            order_id=response.order_id,
+            market_slug=position.market_slug,
+            side=SELL,
+            direction=position.direction or "UNKNOWN",
+            size=position.size,
+            price=price,
+            total_cost=cost_basis,
+            fee=0.0,
+            timestamp=datetime.now(tz=timezone.utc),
+            is_paper=False,
+        ))
         self.console.trade_sell(
             f"Sold {position.size:.4f} shares from {position.market_slug} at ${price:.4f} each."
         )
         return response
+
+    def get_trade_history(self) -> list[Trade]:
+        """Return all live trades executed so far."""
+        return list(self._trades)
 
     def cancel_all_orders(self) -> None:
         self._wait_for_rate_limit()

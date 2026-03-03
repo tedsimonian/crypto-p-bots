@@ -193,6 +193,7 @@ class BotDashboard:
             Layout(name="data_row", size=14),
             Layout(name="logs"),  # ratio=1 fills remaining
             Layout(name="bottom_row", size=12),
+            Layout(name="command", size=1),
         )
 
         # Status — dynamic countdown + BTC + Up/Down + signals + summary
@@ -222,6 +223,8 @@ class BotDashboard:
         root["bottom_row"]["config"].update(self._render_config(state))
         root["bottom_row"]["analysis"].update(self._render_analysis(state))
 
+        # Command input prompt
+        root["command"].update(self._render_command_input(state))
         return root
 
     # ------------------------------------------------------------------ #
@@ -234,19 +237,21 @@ class BotDashboard:
         tbl = Table(
             show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
         )
+        tbl.add_column("#", style="dim", width=3)
         tbl.add_column("Dir", style="cyan", width=4)
         tbl.add_column("Shares", justify="right")
         tbl.add_column("Cost", justify="right")
         tbl.add_column("PnL", justify="right")
 
         if not positions:
-            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014")
+            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
         else:
-            for pos in positions:
+            for idx, pos in enumerate(positions, 1):
                 d = pos.direction if pos.direction else "\u2014"
                 dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
                 pnl = pos.unrealized_pnl
                 tbl.add_row(
+                    str(idx),
                     Text(d, style=f"bold {dc}"),
                     f"{pos.size:.1f}",
                     format_usd(pos.size * pos.entry_price),
@@ -423,3 +428,18 @@ class BotDashboard:
             title="[bold cyan]Analysis[/bold cyan]",
             subtitle="[dim]momentum \u2022 orderbook \u2022 odds \u2022 decision[/dim]",
         )
+
+    # ------------------------------------------------------------------ #
+    # Command input prompt
+    # ------------------------------------------------------------------ #
+
+    def _render_command_input(self, state: Dict[str, Any]) -> Text:
+        buf = state.get("command_buffer", "")
+        text = Text()
+        text.append(" > ", style="bold cyan")
+        if buf:
+            text.append(buf, style="bold white")
+        else:
+            text.append("type a command (help for options)", style="dim")
+        text.append("\u2588", style="bold white")  # block cursor
+        return text

@@ -150,6 +150,17 @@ def start(
         ),
         rich_help_panel="Risk Management",
     ),
+    max_order_failures: int = typer.Option(
+        5,
+        "--max-order-failures",
+        "-F",
+        envvar="MAX_ORDER_FAILURES",
+        help=(
+            "Maximum consecutive failed order attempts before skipping a market. "
+            "Increase for flaky connections. [value: integer, e.g. 5]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
 ) -> None:
     """Start a trading bot with specified configuration."""
 
@@ -182,6 +193,7 @@ def start(
         risk_pct=risk_pct,
         min_balance=min_balance,
         min_balance_pct=min_balance_pct,
+        max_order_failures=max_order_failures,
     )
     console = BotConsole(verbose=settings.verbose)
     setup_logging(settings.verbose, console=console.console)

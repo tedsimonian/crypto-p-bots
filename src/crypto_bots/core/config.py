@@ -66,6 +66,10 @@ class Settings:
     # e.g. 70.0 means if the bot earned $2 profit, max position grows by $1.40.
     profit_reinvest_pct: float = 70.0
 
+    # Maximum consecutive order failures before skipping a market.
+    # Default 5.  Increase for flaky connections, decrease to fail fast.
+    max_order_failures: int = 5
+
     # UI flags
     verbose: bool = False
 
@@ -129,6 +133,9 @@ def load_settings() -> Settings:
     min_balance_pct = float(min_balance_pct_raw) if min_balance_pct_raw else None
     min_balance = float(min_balance_raw) if min_balance_raw else None
 
+    max_order_failures_raw = os.getenv("MAX_ORDER_FAILURES")
+    max_order_failures = int(max_order_failures_raw) if max_order_failures_raw else 5
+
     return Settings(
         private_key=private_key,
         funder_address=funder_address,
@@ -150,6 +157,7 @@ def load_settings() -> Settings:
         risk_pct=risk_pct,
         min_balance=min_balance,
         min_balance_pct=min_balance_pct,
+        max_order_failures=max_order_failures,
     )
 
 
