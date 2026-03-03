@@ -76,6 +76,12 @@ uv run crypto-bot start btc-5min --amount 5 --max-position 25
 | `--min-balance` | `-b` | Shut down if balance falls to $X |
 | `--min-balance-pct` | `-B` | Shut down if balance falls to X% of peak (high-water mark) |
 | `--max-order-failures` | `-F` | Skip market after N consecutive failed orders (default: 5) |
+| **Take Profit** | | |
+| `--take-profit` | `-t` | Sell position when profit exceeds X% (level 1). Halved in last 150s |
+| `--take-profit-ceiling` | | Force sell when token price reaches this level (default: 0.85) |
+| `--take-profit-final` | | Level 2 threshold: sell remaining position at X% profit. Must be > --take-profit |
+| `--take-profit-partial` | | % of position to sell at level 1 when level 2 is set (default: 50) |
+| `--trailing-take-profit` | | At the final TP level, trail peak profit and sell on X% pullback |
 
 ## Interactive Commands
 
@@ -84,11 +90,11 @@ Type these commands while the dashboard is active:
 - `help`: Show available commands.
 - `close <id>`: Close position by ID shown in the Positions table.
 - `close all`: Close all open positions.
-- `set <flag> <value>`: Change a setting live. Examples: `set amount 10`, `set risk 3`, `set stop-loss 15`, `set stop-loss off`.
+- `set <flag> <value>`: Change a setting live. Examples: `set amount 10`, `set risk 3`, `set stop-loss 15`, `set stop-loss off`, `set tp 10`, `set tp off`.
 - `shutdown`: Close all positions and stop the bot.
 - `status`: Show current settings summary.
 
-Settable flags include: `amount`, `risk`, `risk-pct`, `min-edge`, `edge`, `max-position`, `max-pos`, `stop-loss`, `stop-win`, `poll`, `min-balance`, `min-balance-pct`, `max-failures`, and `reinvest`.
+Settable flags include: `amount`, `risk`, `risk-pct`, `min-edge`, `edge`, `max-position`, `max-pos`, `stop-loss`, `stop-win`, `poll`, `min-balance`, `min-balance-pct`, `max-failures`, `reinvest`, `take-profit` (or `tp`), `take-profit-ceiling` (or `tp-ceiling`), `take-profit-final` (or `tp-final`), `take-profit-partial` (or `tp-partial`), and `trailing-take-profit` (or `trailing-tp`).
 
 ## Dashboard Layout
 
@@ -143,8 +149,18 @@ src/crypto_bots/
 3. It waits for the trading window to open.
 4. Each tick: fetches the orderbook, builds indicators, evaluates signals, and applies signal confirmation (2-tick debounce).
 5. Trades are placed based on signal strength with variable position sizing.
-6. Risk is managed via trailing stops, per-position stops, take-profit, HOLD exits, and exit-window mode.
+6. Risk is managed via trailing stops, per-position stops, multi-level take-profit with optional trailing, HOLD exits, and exit-window mode.
 7. When the market closes, positions are resolved, PnL is tracked, and the bot rotates to the next market.
+
+### Take-Profit System
+
+The take-profit system supports two levels with optional trailing:
+
+- **Level 1**: When profit exceeds `--take-profit`, the bot sells `--take-profit-partial`% of the position (default 50%). If no level 2 is set, it sells 100%.
+- **Level 2**: When profit exceeds `--take-profit-final`, the bot sells the remaining position.
+- **Trailing mode**: When `--trailing-take-profit` is set, the final level (level 1 if single-level, level 2 if multi-level) does not sell immediately. Instead, the bot tracks peak profit and sells when profit drops the specified percentage points from peak. For example, `--take-profit 10 --trailing-take-profit 3` triggers at 10% profit, and if profit peaks at 15%, the bot sells at 12%.
+- **Time adjustment**: In the last 150 seconds of a market window, all profit thresholds are halved to lock in smaller gains before the window closes.
+- **Safety overrides**: A price ceiling hit (token price >= `--take-profit-ceiling`) or a signal reversal while profitable always forces an immediate full sell, bypassing levels and trailing.
 ## Environment Variables Table
 
 | Variable | Default | Description |
@@ -173,5 +189,8 @@ src/crypto_bots/
 | `PER_POSITION_STOP_LOSS_PCT` | | Sell position if it loses X% from entry. |
 | `HOLD_EXIT_LOSS_PCT` | `5.0` | Exit loss threshold for HOLD signals. |
 | `HOLD_EXIT_TIME_THRESHOLD` | `120` | Exit time threshold (seconds) for HOLD signals. |
-| `TAKE_PROFIT_PCT` | | Profit percentage to trigger exit. |
-| `TAKE_PROFIT_PRICE_CEILING` | `0.85` | Token price ceiling to trigger exit. |
+| `TAKE_PROFIT_PCT` | | Level 1 profit percentage to trigger exit. |
+| `TAKE_PROFIT_PCT_FINAL` | | Level 2 profit percentage (must be > TAKE_PROFIT_PCT). |
+| `TAKE_PROFIT_PARTIAL_PCT` | `50.0` | % of position to sell at level 1 when level 2 is set. |
+| `TAKE_PROFIT_PRICE_CEILING` | `0.85` | Token price ceiling to force full exit. |
+| `TRAILING_TAKE_PROFIT_PCT` | | Trail peak profit at final level; sell on X% pullback. |

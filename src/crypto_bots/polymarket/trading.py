@@ -178,6 +178,63 @@ class OrderManager:
         )
         return response
 
+    def sell_partial(self, position: Position, shares_to_sell: float) -> OrderResponse:
+        """Sell *shares_to_sell* shares of a position (partial exit).
+
+        If *shares_to_sell* >= position.size, delegates to sell_position().
+        Otherwise sells only the requested quantity.
+        """
+        if shares_to_sell >= position.size:
+            return self.sell_position(position)
+
+        if shares_to_sell <= 0:
+            raise TradingError("Shares to sell must be greater than zero.")
+
+        price = self._calculate_market_price(
+            token_id=position.token_id,
+            side=SELL,
+            amount=shares_to_sell,
+        )
+
+        market_info = MarketInfo(
+            condition_id=position.market_slug,
+            token_id_yes=position.token_id,
+            token_id_no=position.token_id,
+            question=position.market_slug,
+            slug=position.market_slug,
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            tick_size=0.01,
+            neg_risk=False,
+            is_active=True,
+        )
+
+        response = self._post_fok_order(
+            token_id=position.token_id,
+            side=SELL,
+            price=price,
+            amount=shares_to_sell,
+            market=market_info,
+        )
+        cost_basis = shares_to_sell * position.entry_price
+        self._trades.append(Trade(
+            order_id=response.order_id,
+            market_slug=position.market_slug,
+            side=SELL,
+            direction=position.direction or "UNKNOWN",
+            size=shares_to_sell,
+            price=price,
+            total_cost=cost_basis,
+            fee=0.0,
+            timestamp=datetime.now(tz=timezone.utc),
+            is_paper=False,
+        ))
+        self.console.trade_sell(
+            f"Sold {shares_to_sell:.4f}/{position.size:.4f} shares from "
+            f"{position.market_slug} at ${price:.4f} each."
+        )
+        return response
+
     def get_trade_history(self) -> list[Trade]:
         """Return all live trades executed so far."""
         return list(self._trades)

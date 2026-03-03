@@ -136,6 +136,16 @@ _SETTABLE_FLAGS: dict[str, tuple[str, type, str]] = {
     "min-balance-pct": ("min_balance_pct", float, "Min balance %"),
     "max-failures": ("max_order_failures", int, "Max order failures"),
     "reinvest": ("profit_reinvest_pct", float, "Reinvest %"),
+    "take-profit": ("take_profit_pct", float, "Take profit %"),
+    "tp": ("take_profit_pct", float, "Take profit %"),
+    "take-profit-ceiling": ("take_profit_price_ceiling", float, "TP price ceiling"),
+    "tp-ceiling": ("take_profit_price_ceiling", float, "TP price ceiling"),
+    "take-profit-final": ("take_profit_pct_final", float, "TP level 2 %"),
+    "tp-final": ("take_profit_pct_final", float, "TP level 2 %"),
+    "take-profit-partial": ("take_profit_partial_pct", float, "TP partial sell %"),
+    "tp-partial": ("take_profit_partial_pct", float, "TP partial sell %"),
+    "trailing-take-profit": ("trailing_take_profit_pct", float, "Trailing TP %"),
+    "trailing-tp": ("trailing_take_profit_pct", float, "Trailing TP %"),
 }
 
 # Settings attributes that accept None (Optional fields).
@@ -149,6 +159,9 @@ _NULLABLE_ATTRS: set[str] = {
     "hard_loss_limit_usd",
     "min_balance",
     "min_balance_pct",
+    "take_profit_pct",
+    "take_profit_pct_final",
+    "trailing_take_profit_pct",
 }
 
 
@@ -327,6 +340,17 @@ class CommandExecutor:
             else "Stop win: OFF",
             f"Poll: {s.poll_interval:.1f}s",
             f"Max failures: {s.max_order_failures}",
+            f"Take profit: {s.take_profit_pct}%"
+            if s.take_profit_pct
+            else "Take profit: OFF",
+            f"TP level 2: {s.take_profit_pct_final}%"
+            if s.take_profit_pct_final
+            else "TP level 2: OFF",
+            f"TP partial: {s.take_profit_partial_pct:.0f}%",
+            f"TP ceiling: {s.take_profit_price_ceiling:.2f}",
+            f"Trailing TP: {s.trailing_take_profit_pct}%"
+            if s.trailing_take_profit_pct
+            else "Trailing TP: OFF",
         ]
         for line in lines:
             self.console.info(line)

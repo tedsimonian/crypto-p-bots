@@ -78,6 +78,14 @@ class BTC5MinBot(BaseBot):
         self.peak_position_profit: float = 0.0
         self.trailing_stop_triggered: str = ""  # reason or empty
 
+        # Take-profit tracking — reset per market
+        # Which TP levels (1, 2) have been triggered per (slug, direction)
+        self._tp_levels_hit: dict[tuple[str, str], set[int]] = {}
+        # Whether trailing TP mode is active per (slug, direction)
+        self._tp_trailing_active: dict[tuple[str, str], bool] = {}
+        # Peak PnL % observed since trailing mode activated
+        self._tp_trailing_peak: dict[tuple[str, str], float] = {}
+
         # Hard loss limit tracking
         self._starting_balance: float = 0.0
         self._peak_balance: float = 0.0  # high-water mark for min_balance_pct
@@ -803,10 +811,13 @@ class BTC5MinBot(BaseBot):
     # ------------------------------------------------------------------
 
     def _reset_trailing_stops(self) -> None:
-        """Reset trailing stop trackers for a new market."""
+        """Reset trailing stop and take-profit trackers for a new market."""
         self.peak_position_value = 0.0
         self.peak_position_profit = 0.0
         self.trailing_stop_triggered = ""
+        self._tp_levels_hit.clear()
+        self._tp_trailing_active.clear()
+        self._tp_trailing_peak.clear()
 
     def _check_trailing_stops(self, market: MarketInfo) -> bool:
         """Check whether any trailing stop condition is met.
@@ -958,15 +969,30 @@ class BTC5MinBot(BaseBot):
     # ------------------------------------------------------------------
 
     def _check_take_profit(self, market: MarketInfo, live: Live) -> None:
-        """Sell profitable positions when risk/reward no longer justifies holding.
+        """Multi-level take-profit with optional trailing.
 
-        Triggers on three conditions (any one is sufficient):
-        1. Position profit > take_profit_pct (time-adjusted: halved in last 150s)
-        2. Token price > take_profit_price_ceiling (asymmetric risk near $1.00)
-        3. Signal has turned against the position while profitable (lock gains)
+        Level system:
+          Level 1: sell take_profit_partial_pct% of position at take_profit_pct.
+          Level 2: sell remaining at take_profit_pct_final.
+          If take_profit_pct_final is None, level 1 sells 100%.
+
+        Trailing:
+          When trailing_take_profit_pct is set, the *final* level does NOT
+          sell immediately.  Instead, it activates trailing mode: the bot
+          tracks peak profit and sells when profit drops
+          trailing_take_profit_pct percentage points from the peak.
+
+        Safety overrides (bypass levels/trailing, sell 100% immediately):
+          - Token price >= take_profit_price_ceiling (asymmetric risk).
+          - Signal reversal while profitable (>= half threshold).
+
+        In the last 150 seconds, profit thresholds are halved.
         """
         tp_pct = self.settings.take_profit_pct
         ceiling = self.settings.take_profit_price_ceiling
+        tp_final = self.settings.take_profit_pct_final
+        partial_pct = self.settings.take_profit_partial_pct
+        trailing_tp = self.settings.trailing_take_profit_pct
 
         # Feature is disabled if no percentage threshold is configured
         if tp_pct is None:
@@ -978,15 +1004,15 @@ class BTC5MinBot(BaseBot):
 
         seconds_remaining = self._seconds_remaining(market)
 
-        # Time-adjusted threshold: halve the required profit in the last 150s
-        # to lock in smaller gains as the window closes.
-        if seconds_remaining < 150:
-            effective_tp_pct = tp_pct * 0.5
-        else:
-            effective_tp_pct = tp_pct
-        tp_frac = effective_tp_pct / 100.0
+        # Time-adjusted thresholds: halve in the last 150s
+        time_factor = 0.5 if seconds_remaining < 150 else 1.0
+        effective_tp1 = tp_pct * time_factor
+        effective_tp2 = (tp_final * time_factor) if tp_final is not None else None
+        tp1_frac = effective_tp1 / 100.0
+        tp2_frac = (effective_tp2 / 100.0) if effective_tp2 is not None else None
+        has_level_2 = tp2_frac is not None
 
-        # Check if signal is opposing any held position
+        # Current signal for reversal detection
         current_action = (
             self.last_decision.action if self.last_decision is not None else "HOLD"
         )
@@ -1001,55 +1027,184 @@ class BTC5MinBot(BaseBot):
                 continue
             pnl_pct = (current_price - pos.entry_price) / pos.entry_price
 
-            # Must be profitable to trigger take-profit
+            # Must be profitable to trigger any take-profit logic
             if pnl_pct <= 0:
                 continue
 
-            reason = ""
+            pos_key = (market.slug, pos.direction)
+            levels_hit = self._tp_levels_hit.get(pos_key, set())
 
-            # Condition 1: profit exceeds threshold
-            if pnl_pct >= tp_frac:
-                reason = (
-                    f"profit {pnl_pct:.1%} >= {effective_tp_pct:.1f}% threshold"
-                )
-
-            # Condition 2: price near ceiling (asymmetric risk)
-            elif current_price >= ceiling:
+            # ── Safety override 1: price ceiling (always full sell) ──
+            if current_price >= ceiling:
                 reason = (
                     f"price {current_price:.2f} >= {ceiling:.2f} ceiling "
                     f"(remaining upside ${1.0 - current_price:.2f}, "
                     f"downside ${current_price:.2f})"
                 )
-
-            # Condition 3: signal turned against position while profitable
-            elif pnl_pct >= tp_frac * 0.5:  # at least half the threshold
-                signal_opposes = (
-                    (pos.direction == "UP" and current_action == "BUY_DOWN")
-                    or (pos.direction == "DOWN" and current_action == "BUY_UP")
+                self._execute_tp_sell(
+                    market, pos, current_price, pos.size, reason
                 )
-                if signal_opposes:
-                    reason = (
-                        f"signal reversed to {current_action} while "
-                        f"{pnl_pct:.1%} profitable — locking gains"
-                    )
-
-            if not reason:
+                # Deactivate trailing if it was running
+                self._tp_trailing_active.pop(pos_key, None)
+                self._tp_trailing_peak.pop(pos_key, None)
                 continue
 
-            self.console.profit(
-                f"Take profit: selling {pos.direction} position — {reason}"
+            # ── Safety override 2: signal reversal (always full sell) ──
+            reversal_threshold = tp1_frac * 0.5
+            signal_opposes = (
+                (pos.direction == "UP" and current_action == "BUY_DOWN")
+                or (pos.direction == "DOWN" and current_action == "BUY_UP")
             )
-            try:
-                if isinstance(self.execution_engine, PaperTradingEngine):
+            if pnl_pct >= reversal_threshold and signal_opposes:
+                reason = (
+                    f"signal reversed to {current_action} while "
+                    f"{pnl_pct:.1%} profitable \u2014 locking gains"
+                )
+                self._execute_tp_sell(
+                    market, pos, current_price, pos.size, reason
+                )
+                self._tp_trailing_active.pop(pos_key, None)
+                self._tp_trailing_peak.pop(pos_key, None)
+                continue
+
+            # ── Trailing TP check (if active for this position) ──
+            if self._tp_trailing_active.get(pos_key, False):
+                peak = self._tp_trailing_peak.get(pos_key, pnl_pct)
+                peak = max(peak, pnl_pct)
+                self._tp_trailing_peak[pos_key] = peak
+
+                assert trailing_tp is not None  # noqa: S101
+                trailing_drop = peak - pnl_pct
+                trailing_frac = trailing_tp / 100.0
+                if trailing_drop >= trailing_frac:
+                    level_label = "Level 2" if has_level_2 else ""
+                    reason = (
+                        f"{level_label} trailing TP: profit dropped "
+                        f"{pnl_pct:.1%} from peak {peak:.1%} "
+                        f"(pullback {trailing_drop:.1%} >= {trailing_tp:.1f}%)"
+                    ).strip()
+                    self._execute_tp_sell(
+                        market, pos, current_price, pos.size, reason
+                    )
+                    self._tp_trailing_active.pop(pos_key, None)
+                    self._tp_trailing_peak.pop(pos_key, None)
+                # Still trailing — skip level checks
+                continue
+
+            # ── Level 1 check ──
+            if 1 not in levels_hit and pnl_pct >= tp1_frac:
+                if has_level_2:
+                    # Partial sell at level 1, keep rest for level 2
+                    shares = pos.size * (partial_pct / 100.0)
+                    reason = (
+                        f"Level 1: profit {pnl_pct:.1%} >= "
+                        f"{effective_tp1:.1f}% \u2014 selling {partial_pct:.0f}%"
+                    )
+                    self._execute_tp_sell(
+                        market, pos, current_price, shares, reason
+                    )
+                    levels_hit.add(1)
+                    self._tp_levels_hit[pos_key] = levels_hit
+                elif trailing_tp is not None:
+                    # Single level with trailing: activate trailing mode
+                    self._tp_trailing_active[pos_key] = True
+                    self._tp_trailing_peak[pos_key] = pnl_pct
+                    self.console.info(
+                        f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
+                        f">= {effective_tp1:.1f}% \u2014 trailing mode activated"
+                    )
+                    levels_hit.add(1)
+                    self._tp_levels_hit[pos_key] = levels_hit
+                else:
+                    # Single level, no trailing: sell 100%
+                    reason = (
+                        f"profit {pnl_pct:.1%} >= {effective_tp1:.1f}% threshold"
+                    )
+                    self._execute_tp_sell(
+                        market, pos, current_price, pos.size, reason
+                    )
+                    levels_hit.add(1)
+                    self._tp_levels_hit[pos_key] = levels_hit
+                continue
+
+            # ── Level 2 check (only if level 1 was hit) ──
+            if (
+                has_level_2
+                and 1 in levels_hit
+                and 2 not in levels_hit
+                and tp2_frac is not None
+                and pnl_pct >= tp2_frac
+            ):
+                if trailing_tp is not None:
+                    # Level 2 with trailing: activate trailing mode
+                    self._tp_trailing_active[pos_key] = True
+                    self._tp_trailing_peak[pos_key] = pnl_pct
+                    self.console.info(
+                        f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
+                        f">= {effective_tp2:.1f}% (L2) \u2014 trailing mode activated"
+                    )
+                    levels_hit.add(2)
+                    self._tp_levels_hit[pos_key] = levels_hit
+                else:
+                    # Level 2, no trailing: sell remaining 100%
+                    reason = (
+                        f"Level 2: profit {pnl_pct:.1%} >= "
+                        f"{effective_tp2:.1f}% threshold"
+                    )
+                    self._execute_tp_sell(
+                        market, pos, current_price, pos.size, reason
+                    )
+                    levels_hit.add(2)
+                    self._tp_levels_hit[pos_key] = levels_hit
+
+        self._update_dashboard(live)
+
+    def _execute_tp_sell(
+        self,
+        market: MarketInfo,
+        pos: "Position",
+        current_price: float,
+        shares: float,
+        reason: str,
+    ) -> None:
+        """Execute a take-profit sell (full or partial)."""
+        is_partial = shares < pos.size
+        label = (
+            f"{shares:.0f}/{pos.size:.0f} {pos.direction}"
+            if is_partial
+            else f"{pos.direction}"
+        )
+        self.console.profit(f"Take profit: selling {label} position \u2014 {reason}")
+
+        try:
+            if isinstance(self.execution_engine, PaperTradingEngine):
+                if is_partial:
+                    self.execution_engine.sell_partial(
+                        market, pos, shares, current_price
+                    )
+                else:
                     self.execution_engine.sell_position(
                         market, pos, current_price
                     )
-                elif isinstance(self.execution_engine, OrderManager):
-                    self.execution_engine.sell_position(pos)
-            except Exception as exc:
-                self.console.warning(f"Take profit sell failed: {exc}")
-
-        self._update_dashboard(live)
+            elif isinstance(self.execution_engine, OrderManager):
+                if is_partial:
+                    response = self.execution_engine.sell_partial(pos, shares)
+                    if response.status.upper() in {
+                        "REJECTED", "FAILED", "CANCELED"
+                    }:
+                        self.console.warning(
+                            f"Take profit partial sell rejected: {response.error_msg}"
+                        )
+                else:
+                    response = self.execution_engine.sell_position(pos)
+                    if response.status.upper() in {
+                        "REJECTED", "FAILED", "CANCELED"
+                    }:
+                        self.console.warning(
+                            f"Take profit sell rejected: {response.error_msg}"
+                        )
+        except Exception as exc:
+            self.console.warning(f"Take profit sell failed: {exc}")
 
     # ------------------------------------------------------------------
     # HOLD-signal exit logic (P1)

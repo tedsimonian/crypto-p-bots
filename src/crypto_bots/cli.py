@@ -161,6 +161,61 @@ def start(
         ),
         rich_help_panel="Risk Management",
     ),
+    # ── Take Profit ─────────────────────────────────────────────────
+    take_profit: Optional[float] = typer.Option(
+        None,
+        "--take-profit",
+        "-t",
+        envvar="TAKE_PROFIT_PCT",
+        help=(
+            "Take profit at this % gain. Sells position when profit exceeds "
+            "this threshold. With --take-profit-final set, this is level 1 "
+            "(partial sell). [value: 0-100, e.g. 10 = take profit at 10%]"
+        ),
+        rich_help_panel="Take Profit",
+    ),
+    take_profit_ceiling: float = typer.Option(
+        0.85,
+        "--take-profit-ceiling",
+        envvar="TAKE_PROFIT_PRICE_CEILING",
+        help=(
+            "Force sell when token price reaches this level (asymmetric risk). "
+            "[value: 0-1, e.g. 0.85 = sell when price >= $0.85]"
+        ),
+        rich_help_panel="Take Profit",
+    ),
+    take_profit_final: Optional[float] = typer.Option(
+        None,
+        "--take-profit-final",
+        envvar="TAKE_PROFIT_PCT_FINAL",
+        help=(
+            "Level 2 take-profit threshold. Must be > --take-profit. "
+            "Sells remaining position at this % gain. "
+            "[value: 0-100, e.g. 20 = sell rest at 20%]"
+        ),
+        rich_help_panel="Take Profit",
+    ),
+    take_profit_partial: float = typer.Option(
+        50.0,
+        "--take-profit-partial",
+        envvar="TAKE_PROFIT_PARTIAL_PCT",
+        help=(
+            "Percentage of position to sell at level 1 (when level 2 is set). "
+            "[value: 0-100 exclusive, e.g. 50 = sell half at level 1]"
+        ),
+        rich_help_panel="Take Profit",
+    ),
+    trailing_take_profit: Optional[float] = typer.Option(
+        None,
+        "--trailing-take-profit",
+        envvar="TRAILING_TAKE_PROFIT_PCT",
+        help=(
+            "Trailing take-profit. At the final TP level, instead of selling "
+            "immediately, let profits run and sell when they drop this many "
+            "percentage points from peak. [value: 0-100, e.g. 3]"
+        ),
+        rich_help_panel="Take Profit",
+    ),
 ) -> None:
     """Start a trading bot with specified configuration."""
 
@@ -194,6 +249,11 @@ def start(
         min_balance=min_balance,
         min_balance_pct=min_balance_pct,
         max_order_failures=max_order_failures,
+        take_profit_pct=take_profit,
+        take_profit_pct_final=take_profit_final,
+        take_profit_partial_pct=take_profit_partial,
+        take_profit_price_ceiling=take_profit_ceiling,
+        trailing_take_profit_pct=trailing_take_profit,
     )
     console = BotConsole(verbose=settings.verbose)
     setup_logging(settings.verbose, console=console.console)
@@ -220,7 +280,8 @@ def start(
         f"[bold cyan]Trailing Stop Win:[/bold cyan] {tsw_text}\n"
         f"[bold cyan]Hard Loss Limit:[/bold cyan] {_hard_loss_text(settings)}\n"
         f"[bold cyan]Risk Rule:[/bold cyan] {_risk_rule_text(settings)}\n"
-        f"[bold cyan]Min Balance:[/bold cyan] {_min_balance_text(settings)}"
+        f"[bold cyan]Min Balance:[/bold cyan] {_min_balance_text(settings)}\n"
+        f"[bold cyan]Take Profit:[/bold cyan] {_take_profit_text(settings)}"
     )
     console.console.print(
         Panel(banner_text, title="[bold]Starting Bot[/bold]", expand=False)
@@ -272,6 +333,22 @@ def _min_balance_text(settings: Settings) -> str:
     if settings.min_balance_pct is not None:
         parts.append(f"{settings.min_balance_pct:.1f}% of peak")
     return " / ".join(parts) if parts else "OFF"
+
+
+def _take_profit_text(settings: Settings) -> str:
+    """Format the take-profit settings for display."""
+    if settings.take_profit_pct is None:
+        return "OFF"
+    parts: list[str] = [f"{settings.take_profit_pct:.1f}%"]
+    if settings.take_profit_pct_final is not None:
+        parts.append(
+            f"L2 at {settings.take_profit_pct_final:.1f}% "
+            f"(partial {settings.take_profit_partial_pct:.0f}%)"
+        )
+    if settings.trailing_take_profit_pct is not None:
+        parts.append(f"trailing {settings.trailing_take_profit_pct:.1f}%")
+    parts.append(f"ceiling {settings.take_profit_price_ceiling:.2f}")
+    return ", ".join(parts)
 
 @app.command()
 def status() -> None:

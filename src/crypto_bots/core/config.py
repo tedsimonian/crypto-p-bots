@@ -63,14 +63,24 @@ class Settings:
     hold_exit_loss_pct: float = 5.0
     hold_exit_time_threshold: int = 120
 
-    # Take-profit settings.  Sell a profitable position when:
-    #  1. Profit exceeds take_profit_pct (%), OR
-    #  2. Token price exceeds take_profit_price_ceiling (extreme price,
-    #     asymmetric risk/reward).
-    # In the last 150 seconds, the profit threshold is halved to lock in
-    # smaller gains before the window closes.  None means disabled.
+    # Take-profit settings.
+    #  Level 1: sell take_profit_partial_pct% of position when profit
+    #           exceeds take_profit_pct (%).
+    #  Level 2: sell remaining when profit exceeds take_profit_pct_final (%).
+    #           If take_profit_pct_final is None, level 1 sells 100%.
+    #  Ceiling: sell ALL if token price >= take_profit_price_ceiling
+    #           (asymmetric risk/reward near $1.00).
+    #  Trailing: if trailing_take_profit_pct is set, the final level does
+    #           NOT sell immediately — instead it trails the peak profit and
+    #           sells when profit drops trailing_take_profit_pct percentage
+    #           points from the peak.
+    #  In the last 150 seconds, profit thresholds are halved to lock in
+    #  smaller gains before the window closes.  None means disabled.
     take_profit_pct: Optional[float] = None
+    take_profit_pct_final: Optional[float] = None
+    take_profit_partial_pct: float = 50.0
     take_profit_price_ceiling: float = 0.85
+    trailing_take_profit_pct: Optional[float] = None
 
     # Minimum balance floor.  If the account balance falls to or below
     # this value the bot shuts down to preserve remaining capital.
@@ -164,7 +174,12 @@ def load_settings() -> Settings:
     # Take-profit from environment
     tp_pct_raw = os.getenv("TAKE_PROFIT_PCT")
     take_profit_pct = float(tp_pct_raw) if tp_pct_raw else None
+    tp_final_raw = os.getenv("TAKE_PROFIT_PCT_FINAL")
+    take_profit_pct_final = float(tp_final_raw) if tp_final_raw else None
+    take_profit_partial_pct = float(os.getenv("TAKE_PROFIT_PARTIAL_PCT", "50.0"))
     take_profit_price_ceiling = float(os.getenv("TAKE_PROFIT_PRICE_CEILING", "0.85"))
+    trailing_tp_raw = os.getenv("TRAILING_TAKE_PROFIT_PCT")
+    trailing_take_profit_pct = float(trailing_tp_raw) if trailing_tp_raw else None
 
     return Settings(
         private_key=private_key,
@@ -192,7 +207,10 @@ def load_settings() -> Settings:
         hold_exit_loss_pct=hold_exit_loss_pct,
         hold_exit_time_threshold=hold_exit_time_threshold,
         take_profit_pct=take_profit_pct,
+        take_profit_pct_final=take_profit_pct_final,
+        take_profit_partial_pct=take_profit_partial_pct,
         take_profit_price_ceiling=take_profit_price_ceiling,
+        trailing_take_profit_pct=trailing_take_profit_pct,
     )
 
 
@@ -288,3 +306,28 @@ def validate_settings(settings: Settings) -> None:
             f"take-profit-price-ceiling must be between 0 and 1 "
             f"(got {settings.take_profit_price_ceiling})"
         )
+    if settings.take_profit_pct_final is not None:
+        if not (0.0 < settings.take_profit_pct_final <= 100.0):
+            raise ConfigError(
+                f"take-profit-pct-final must be between 0 and 100 "
+                f"(got {settings.take_profit_pct_final})"
+            )
+        if (
+            settings.take_profit_pct is not None
+            and settings.take_profit_pct_final <= settings.take_profit_pct
+        ):
+            raise ConfigError(
+                f"take-profit-pct-final ({settings.take_profit_pct_final}) must be "
+                f"greater than take-profit-pct ({settings.take_profit_pct})"
+            )
+    if not (0.0 < settings.take_profit_partial_pct < 100.0):
+        raise ConfigError(
+            f"take-profit-partial-pct must be between 0 and 100 exclusive "
+            f"(got {settings.take_profit_partial_pct})"
+        )
+    if settings.trailing_take_profit_pct is not None:
+        if not (0.0 < settings.trailing_take_profit_pct <= 100.0):
+            raise ConfigError(
+                f"trailing-take-profit-pct must be between 0 and 100 "
+                f"(got {settings.trailing_take_profit_pct})"
+            )
