@@ -53,6 +53,25 @@ class Settings:
     # (fixed trade_amount is used instead).
     risk_pct: Optional[float] = None
 
+    # Per-position stop loss: sell any single position that has lost more
+    # than this percentage from entry price.  None means disabled.
+    per_position_stop_loss_pct: Optional[float] = None
+
+    # HOLD-signal exit thresholds.  When the signal is HOLD, positions
+    # losing more than hold_exit_loss_pct (%) OR with fewer than
+    # hold_exit_time_threshold seconds remaining (with any loss) are sold.
+    hold_exit_loss_pct: float = 5.0
+    hold_exit_time_threshold: int = 120
+
+    # Take-profit settings.  Sell a profitable position when:
+    #  1. Profit exceeds take_profit_pct (%), OR
+    #  2. Token price exceeds take_profit_price_ceiling (extreme price,
+    #     asymmetric risk/reward).
+    # In the last 150 seconds, the profit threshold is halved to lock in
+    # smaller gains before the window closes.  None means disabled.
+    take_profit_pct: Optional[float] = None
+    take_profit_price_ceiling: float = 0.85
+
     # Minimum balance floor.  If the account balance falls to or below
     # this value the bot shuts down to preserve remaining capital.
     # Flat USD (min_balance) or percentage of peak balance (min_balance_pct).
@@ -136,6 +155,17 @@ def load_settings() -> Settings:
     max_order_failures_raw = os.getenv("MAX_ORDER_FAILURES")
     max_order_failures = int(max_order_failures_raw) if max_order_failures_raw else 5
 
+    # Per-position stop loss from environment
+    pp_sl_raw = os.getenv("PER_POSITION_STOP_LOSS_PCT")
+    per_position_stop_loss_pct = float(pp_sl_raw) if pp_sl_raw else None
+    hold_exit_loss_pct = float(os.getenv("HOLD_EXIT_LOSS_PCT", "5.0"))
+    hold_exit_time_threshold = int(os.getenv("HOLD_EXIT_TIME_THRESHOLD", "120"))
+
+    # Take-profit from environment
+    tp_pct_raw = os.getenv("TAKE_PROFIT_PCT")
+    take_profit_pct = float(tp_pct_raw) if tp_pct_raw else None
+    take_profit_price_ceiling = float(os.getenv("TAKE_PROFIT_PRICE_CEILING", "0.85"))
+
     return Settings(
         private_key=private_key,
         funder_address=funder_address,
@@ -158,6 +188,11 @@ def load_settings() -> Settings:
         min_balance=min_balance,
         min_balance_pct=min_balance_pct,
         max_order_failures=max_order_failures,
+        per_position_stop_loss_pct=per_position_stop_loss_pct,
+        hold_exit_loss_pct=hold_exit_loss_pct,
+        hold_exit_time_threshold=hold_exit_time_threshold,
+        take_profit_pct=take_profit_pct,
+        take_profit_price_ceiling=take_profit_price_ceiling,
     )
 
 
@@ -222,3 +257,34 @@ def validate_settings(settings: Settings) -> None:
             raise ConfigError(
                 f"min-balance-pct must be between 0 and 100 (got {settings.min_balance_pct})"
             )
+
+    # Validate per-position stop loss
+    if settings.per_position_stop_loss_pct is not None:
+        if not (0.0 < settings.per_position_stop_loss_pct <= 100.0):
+            raise ConfigError(
+                f"per-position-stop-loss must be between 0 and 100 "
+                f"(got {settings.per_position_stop_loss_pct})"
+            )
+    if not (0.0 < settings.hold_exit_loss_pct <= 100.0):
+        raise ConfigError(
+            f"hold-exit-loss-pct must be between 0 and 100 "
+            f"(got {settings.hold_exit_loss_pct})"
+        )
+    if settings.hold_exit_time_threshold <= 0:
+        raise ConfigError(
+            f"hold-exit-time-threshold must be > 0 "
+            f"(got {settings.hold_exit_time_threshold})"
+        )
+
+    # Validate take-profit settings
+    if settings.take_profit_pct is not None:
+        if not (0.0 < settings.take_profit_pct <= 100.0):
+            raise ConfigError(
+                f"take-profit-pct must be between 0 and 100 "
+                f"(got {settings.take_profit_pct})"
+            )
+    if not (0.0 < settings.take_profit_price_ceiling <= 1.0):
+        raise ConfigError(
+            f"take-profit-price-ceiling must be between 0 and 1 "
+            f"(got {settings.take_profit_price_ceiling})"
+        )

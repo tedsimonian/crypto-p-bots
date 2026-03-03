@@ -17,6 +17,7 @@ from crypto_bots.core.models import (
     OrderBookSnapshot,
     PriceLevel,
     StrategyDecision,
+    Trade,
 )
 from crypto_bots.feeds.binance import BinanceFeed
 from crypto_bots.feeds.crypto_prices import CryptoPriceFeed
@@ -86,6 +87,11 @@ class BTC5MinBot(BaseBot):
         # Interactive command system
         self.command_input: CommandInput | None = None
         self.command_executor: CommandExecutor | None = None
+
+        # Signal confirmation state machine (P2: 2-tick debounce)
+        self._signal_state: str = "NEUTRAL"
+        # NEUTRAL / CONFIRMING_UP / LONG_UP / CONFIRMING_DOWN / LONG_DOWN
+        self._signal_confirming_from: str = "NEUTRAL"
 
     def setup(self) -> None:
         # Check internet connectivity before proceeding
@@ -173,7 +179,7 @@ class BTC5MinBot(BaseBot):
             # --- Phase 1: discover market (prints normally) ---
             self._ensure_market_selected()
             if self.current_market is None:
-                time.sleep(self.settings.poll_interval)
+                self._sleep_with_command_polling(self.settings.poll_interval)
                 continue
 
             if self._market_is_closed(self.current_market):
@@ -217,11 +223,14 @@ class BTC5MinBot(BaseBot):
             if self._market_is_closed(self.current_market):
                 return  # exit Live context, outer loop resolves
 
+                # Verify WS subscription matches current market tokens
+                self._ensure_ws_subscription()
+
             try:
                 if self._seconds_remaining(self.current_market) < 30:
                     self.skip_current_market = True
                     self._update_dashboard(live)
-                    time.sleep(min(self.settings.poll_interval, 3.0))
+                    self._sleep_with_command_polling(min(self.settings.poll_interval, 3.0))
                     continue
 
                 if not self.feed_started:
@@ -250,22 +259,54 @@ class BTC5MinBot(BaseBot):
                     orderbook_snapshot
                 )
                 self.last_market_odds = self._extract_market_odds(orderbook_snapshot)
-                self.last_decision = self.strategy.evaluate(
+
+                # Update paper position prices with latest market odds
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    self.execution_engine.update_position_prices(
+                        self.current_market.slug,
+                        self.last_market_odds.get("up_probability", 0.0),
+                        self.last_market_odds.get("down_probability", 0.0),
+                    )
+                seconds_remaining = self._seconds_remaining(self.current_market)
+
+                # P5: Pass time_remaining to strategy for mean reversion signal
+                raw_decision = self.strategy.evaluate(
                     indicators=indicators,
                     orderbook_metrics=self.last_orderbook_metrics,
                     market_odds=self.last_market_odds,
+                    time_remaining_seconds=seconds_remaining,
                 )
+
+                # P2: Signal confirmation debounce
+                self.last_decision = self._apply_signal_confirmation(raw_decision)
+
+                # P4: Per-position stop loss (before trailing stops)
+                self._check_per_position_stops(self.current_market, live)
 
                 # Check trailing stops BEFORE placing new trades.
                 if self._check_trailing_stops(self.current_market):
                     self._execute_trailing_stop_sell(self.current_market, live)
-                    time.sleep(self.settings.poll_interval)
+                    self._sleep_with_command_polling(self.settings.poll_interval)
                     continue
 
-                # Direction-switching: sell opposing positions before buying.
+                # P0: Direction switch (full exit via modified method)
                 self._maybe_switch_direction(self.current_market, self.last_decision, live)
 
-                self._maybe_place_trade(self.current_market, self.last_decision)
+                # P1: HOLD signal evaluates exits for losing positions
+                if self.last_decision.action == "HOLD":
+                    self._evaluate_hold_exits(self.current_market, live)
+
+                # Take profit on winning positions when risk/reward justifies it
+                self._check_take_profit(self.current_market, live)
+
+                # P3: Exit-only mode — sell losers when < 90s remaining
+                if seconds_remaining < 90:
+                    self._sell_exit_window_losers(self.current_market, live)
+
+                # P3: Only place new trades if not in exit-only mode
+                # (time-decay sizing handled inside _maybe_place_trade)
+                if seconds_remaining >= 90:
+                    self._maybe_place_trade(self.current_market, self.last_decision)
 
                 self._poll_commands()
                 self._update_dashboard(live)
@@ -276,7 +317,7 @@ class BTC5MinBot(BaseBot):
                 except Exception:
                     pass  # dashboard render failed too, skip this frame
 
-            time.sleep(self.settings.poll_interval)
+            self._sleep_with_command_polling(self.settings.poll_interval)
 
     # ------------------------------------------------------------------
     # Interactive command callbacks
@@ -322,6 +363,20 @@ class BTC5MinBot(BaseBot):
             self.console.info(f"> {cmd}")
             self.command_executor.execute(cmd)
 
+    def _sleep_with_command_polling(self, duration: float) -> None:
+        """Sleep for *duration* seconds, polling commands every 0.25 s.
+
+        This replaces bare ``time.sleep(poll_interval)`` calls so that
+        user commands (help, shutdown, etc.) are picked up within ~0.25 s
+        instead of waiting for the full poll interval to elapse.
+        """
+        elapsed = 0.0
+        interval = 0.25
+        while elapsed < duration and self.is_running:
+            chunk = min(interval, duration - elapsed)
+            time.sleep(chunk)
+            elapsed += chunk
+            self._poll_commands()
     def shutdown(self) -> None:
         # Restore terminal before anything else so error messages render correctly.
         if self.command_input is not None:
@@ -389,6 +444,31 @@ class BTC5MinBot(BaseBot):
                 token_id_no=self.current_market.token_id_no,
             )
 
+    def _ensure_ws_subscription(self) -> None:
+        """Verify the Polymarket WS subscription matches the current market.
+
+        Catches two failure modes:
+          1. Token mismatch (stale subscription from previous market).
+          2. Subscription was lost (WS reconnect, silent drop).
+        """
+        if self.current_market is None or self.polymarket_feed is None:
+            return
+        sub_yes, sub_no = self.polymarket_feed.get_subscribed_tokens()
+        if (
+            sub_yes != self.current_market.token_id_yes
+            or sub_no != self.current_market.token_id_no
+        ):
+            self.console.warning(
+                "WS subscription mismatch detected — re-subscribing to current market"
+            )
+            self.polymarket_feed.subscribe(
+                token_id_yes=self.current_market.token_id_yes,
+                token_id_no=self.current_market.token_id_no,
+            )
+        else:
+            self.polymarket_feed.ensure_subscribed()
+
+
     def _wait_until_window_open(self, live: Live) -> None:
         if self.current_market is None:
             return
@@ -398,8 +478,11 @@ class BTC5MinBot(BaseBot):
             ).total_seconds()
             if remaining_to_start <= 0:
                 return
+            self._poll_commands()
             self._update_dashboard(live)
-            time.sleep(min(self.settings.poll_interval, max(1.0, remaining_to_start)))
+            self._sleep_with_command_polling(
+                min(self.settings.poll_interval, max(1.0, remaining_to_start))
+            )
 
     def _fetch_orderbook(self, market: MarketInfo) -> OrderBookSnapshot:
         if self.settings.paper_mode or not isinstance(
@@ -536,8 +619,8 @@ class BTC5MinBot(BaseBot):
     ) -> None:
         """Sell opposing positions when the signal flips direction.
 
-        Evaluates profit/loss impact of selling the existing position and
-        sells a fraction proportional to signal confidence.
+        Always fully exits opposing positions to avoid holding both
+        sides simultaneously.
         """
         if decision.action == "HOLD" or self.skip_current_market:
             return
@@ -564,30 +647,15 @@ class BTC5MinBot(BaseBot):
             else:
                 current_price = self.last_market_odds.get("down_probability", 0.5)
 
-            pnl_pct = 0.0
-            if pos.entry_price > 0:
-                pnl_pct = (current_price - pos.entry_price) / pos.entry_price
-
-            # Determine how much to sell:
-            # - High confidence in new direction → sell more
-            # - Currently profitable → sell more aggressively (lock in gains)
-            # - Currently at a loss → sell less (might recover)
-            confidence = min(
-                1.0, abs(decision.edge) / max(self.settings.min_edge, 0.01)
-            )
-            if pnl_pct > 0:
-                sell_fraction = min(1.0, confidence * 1.5)  # aggressive in profit
-            else:
-                sell_fraction = min(1.0, confidence * 0.5)  # cautious in loss
-
-            shares_to_sell = pos.size * sell_fraction
+            # P0: Always full exit on direction switch.
+            shares_to_sell = pos.size
             if shares_to_sell < 1.0:
                 continue
 
             try:
                 if isinstance(self.execution_engine, PaperTradingEngine):
-                    self.execution_engine.sell_partial(
-                        market, pos, shares_to_sell, current_price
+                    self.execution_engine.sell_position(
+                        market, pos, current_price
                     )
                 elif isinstance(self.execution_engine, OrderManager):
                     # For live trading, sell_position handles full exits.
@@ -631,6 +699,10 @@ class BTC5MinBot(BaseBot):
             self.skip_current_market = True
             return
 
+        # P3: Exit-only mode — no new positions when < 90s remaining
+        if seconds_remaining < 90:
+            return
+
         if decision.action == "HOLD":
             return
 
@@ -655,7 +727,12 @@ class BTC5MinBot(BaseBot):
         # Variable sizing: scale by signal confidence (25%-100% of base).
         confidence = min(1.0, abs(decision.edge) / max(self.settings.min_edge, 0.01))
         size_scale = 0.25 + 0.75 * confidence
-        trade_amount = max(min(base_amount * size_scale, max_new_amount), 1.0)
+        # P3: Time-decay position sizing
+        if seconds_remaining < 150:
+            time_scale = 0.5  # half position size in 150-90s window
+        else:
+            time_scale = 1.0  # full conviction in 300-150s window
+        trade_amount = max(min(base_amount * size_scale * time_scale, max_new_amount), 1.0)
 
         # If a min-balance floor is active, never spend more than what
         # keeps us above the floor.
@@ -832,6 +909,309 @@ class BTC5MinBot(BaseBot):
         self.skip_current_market = True
         self._update_dashboard(live)
 
+    # ------------------------------------------------------------------
+    # Per-position stop loss (P4)
+    # ------------------------------------------------------------------
+
+    def _check_per_position_stops(self, market: MarketInfo, live: Live) -> None:
+        """Sell any individual position whose loss exceeds the per-position stop."""
+        threshold = self.settings.per_position_stop_loss_pct
+        if threshold is None:
+            return
+
+        positions = self._positions_for_market(market)
+        if not positions:
+            return
+
+        threshold_frac = threshold / 100.0
+        for pos in positions:
+            if pos.direction == "UP":
+                current_price = self.last_market_odds.get("up_probability", 0.5)
+            else:
+                current_price = self.last_market_odds.get("down_probability", 0.5)
+
+            if pos.entry_price <= 0:
+                continue
+            pnl_pct = (current_price - pos.entry_price) / pos.entry_price
+
+            if pnl_pct < -threshold_frac:
+                self.console.warning(
+                    f"Per-position stop: {pos.direction} position lost "
+                    f"{abs(pnl_pct):.1%} (threshold {threshold:.1f}%), selling"
+                )
+                try:
+                    if isinstance(self.execution_engine, PaperTradingEngine):
+                        self.execution_engine.sell_position(
+                            market, pos, current_price
+                        )
+                    elif isinstance(self.execution_engine, OrderManager):
+                        self.execution_engine.sell_position(pos)
+                except Exception as exc:
+                    self.console.warning(
+                        f"Per-position stop sell failed: {exc}"
+                    )
+
+        self._update_dashboard(live)
+
+    # ------------------------------------------------------------------
+    # Take-profit logic
+    # ------------------------------------------------------------------
+
+    def _check_take_profit(self, market: MarketInfo, live: Live) -> None:
+        """Sell profitable positions when risk/reward no longer justifies holding.
+
+        Triggers on three conditions (any one is sufficient):
+        1. Position profit > take_profit_pct (time-adjusted: halved in last 150s)
+        2. Token price > take_profit_price_ceiling (asymmetric risk near $1.00)
+        3. Signal has turned against the position while profitable (lock gains)
+        """
+        tp_pct = self.settings.take_profit_pct
+        ceiling = self.settings.take_profit_price_ceiling
+
+        # Feature is disabled if no percentage threshold is configured
+        if tp_pct is None:
+            return
+
+        positions = self._positions_for_market(market)
+        if not positions:
+            return
+
+        seconds_remaining = self._seconds_remaining(market)
+
+        # Time-adjusted threshold: halve the required profit in the last 150s
+        # to lock in smaller gains as the window closes.
+        if seconds_remaining < 150:
+            effective_tp_pct = tp_pct * 0.5
+        else:
+            effective_tp_pct = tp_pct
+        tp_frac = effective_tp_pct / 100.0
+
+        # Check if signal is opposing any held position
+        current_action = (
+            self.last_decision.action if self.last_decision is not None else "HOLD"
+        )
+
+        for pos in positions:
+            if pos.direction == "UP":
+                current_price = self.last_market_odds.get("up_probability", 0.5)
+            else:
+                current_price = self.last_market_odds.get("down_probability", 0.5)
+
+            if pos.entry_price <= 0:
+                continue
+            pnl_pct = (current_price - pos.entry_price) / pos.entry_price
+
+            # Must be profitable to trigger take-profit
+            if pnl_pct <= 0:
+                continue
+
+            reason = ""
+
+            # Condition 1: profit exceeds threshold
+            if pnl_pct >= tp_frac:
+                reason = (
+                    f"profit {pnl_pct:.1%} >= {effective_tp_pct:.1f}% threshold"
+                )
+
+            # Condition 2: price near ceiling (asymmetric risk)
+            elif current_price >= ceiling:
+                reason = (
+                    f"price {current_price:.2f} >= {ceiling:.2f} ceiling "
+                    f"(remaining upside ${1.0 - current_price:.2f}, "
+                    f"downside ${current_price:.2f})"
+                )
+
+            # Condition 3: signal turned against position while profitable
+            elif pnl_pct >= tp_frac * 0.5:  # at least half the threshold
+                signal_opposes = (
+                    (pos.direction == "UP" and current_action == "BUY_DOWN")
+                    or (pos.direction == "DOWN" and current_action == "BUY_UP")
+                )
+                if signal_opposes:
+                    reason = (
+                        f"signal reversed to {current_action} while "
+                        f"{pnl_pct:.1%} profitable — locking gains"
+                    )
+
+            if not reason:
+                continue
+
+            self.console.profit(
+                f"Take profit: selling {pos.direction} position — {reason}"
+            )
+            try:
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    self.execution_engine.sell_position(
+                        market, pos, current_price
+                    )
+                elif isinstance(self.execution_engine, OrderManager):
+                    self.execution_engine.sell_position(pos)
+            except Exception as exc:
+                self.console.warning(f"Take profit sell failed: {exc}")
+
+        self._update_dashboard(live)
+
+    # ------------------------------------------------------------------
+    # HOLD-signal exit logic (P1)
+    # ------------------------------------------------------------------
+
+    def _evaluate_hold_exits(self, market: MarketInfo, live: Live) -> None:
+        """During HOLD signals, exit positions that are losing or running out of time."""
+        if self.skip_current_market:
+            return
+
+        positions = self._positions_for_market(market)
+        if not positions:
+            return
+
+        seconds_remaining = self._seconds_remaining(market)
+        loss_threshold = self.settings.hold_exit_loss_pct / 100.0
+        time_threshold = self.settings.hold_exit_time_threshold
+
+        for pos in positions:
+            if pos.direction == "UP":
+                current_price = self.last_market_odds.get("up_probability", 0.5)
+            else:
+                current_price = self.last_market_odds.get("down_probability", 0.5)
+
+            if pos.entry_price <= 0:
+                continue
+            pnl_pct = (current_price - pos.entry_price) / pos.entry_price
+
+            # Condition 1: losing more than hold_exit_loss_pct
+            loss_exit = pnl_pct < -loss_threshold
+            # Condition 2: < time_threshold seconds remaining with ANY loss
+            time_exit = seconds_remaining < time_threshold and pnl_pct < 0
+
+            if not (loss_exit or time_exit):
+                continue
+
+            reason = (
+                f"loss {abs(pnl_pct):.1%} > {self.settings.hold_exit_loss_pct}%"
+                if loss_exit
+                else f"{seconds_remaining}s remaining with {pnl_pct:+.1%} loss"
+            )
+            self.console.info(f"HOLD exit: selling {pos.direction} — {reason}")
+
+            try:
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    self.execution_engine.sell_position(
+                        market, pos, current_price
+                    )
+                elif isinstance(self.execution_engine, OrderManager):
+                    self.execution_engine.sell_position(pos)
+            except Exception as exc:
+                self.console.warning(f"HOLD exit sell failed: {exc}")
+
+        self._update_dashboard(live)
+
+    # ------------------------------------------------------------------
+    # Signal confirmation state machine (P2)
+    # ------------------------------------------------------------------
+
+    def _apply_signal_confirmation(
+        self, decision: StrategyDecision
+    ) -> StrategyDecision:
+        """Apply 2-tick debounce: require 2 consecutive aligned signals to switch.
+
+        Returns the original decision if confirmed, or a HOLD decision if
+        still in the confirming phase.
+        """
+        action = decision.action
+        state = self._signal_state
+        came_from = self._signal_confirming_from
+
+        hold_decision = StrategyDecision(
+            action="HOLD",
+            edge=decision.edge,
+            signals=decision.signals,
+            reason=f"Signal confirmation pending ({decision.action}). {decision.reason}",
+        )
+
+        if state == "NEUTRAL":
+            if action == "BUY_UP":
+                self._signal_state = "CONFIRMING_UP"
+                self._signal_confirming_from = "NEUTRAL"
+                return hold_decision
+            elif action == "BUY_DOWN":
+                self._signal_state = "CONFIRMING_DOWN"
+                self._signal_confirming_from = "NEUTRAL"
+                return hold_decision
+            return decision  # HOLD → stay NEUTRAL
+
+        elif state == "CONFIRMING_UP":
+            if action == "BUY_UP":
+                self._signal_state = "LONG_UP"
+                return decision  # confirmed!
+            elif action == "BUY_DOWN":
+                self._signal_state = "CONFIRMING_DOWN"
+                self._signal_confirming_from = came_from
+                return hold_decision
+            else:  # HOLD → revert
+                self._signal_state = came_from
+                return decision
+
+        elif state == "LONG_UP":
+            if action == "BUY_UP":
+                return decision  # continue
+            elif action == "BUY_DOWN":
+                self._signal_state = "CONFIRMING_DOWN"
+                self._signal_confirming_from = "LONG_UP"
+                return hold_decision
+            return hold_decision  # HOLD → stay LONG_UP, output HOLD
+
+        elif state == "CONFIRMING_DOWN":
+            if action == "BUY_DOWN":
+                self._signal_state = "LONG_DOWN"
+                return decision  # confirmed!
+            elif action == "BUY_UP":
+                self._signal_state = "CONFIRMING_UP"
+                self._signal_confirming_from = came_from
+                return hold_decision
+            else:  # HOLD → revert
+                self._signal_state = came_from
+                return decision
+
+        elif state == "LONG_DOWN":
+            if action == "BUY_DOWN":
+                return decision  # continue
+            elif action == "BUY_UP":
+                self._signal_state = "CONFIRMING_UP"
+                self._signal_confirming_from = "LONG_DOWN"
+                return hold_decision
+            return hold_decision  # HOLD → stay LONG_DOWN, output HOLD
+
+        return decision  # fallback
+
+    # ------------------------------------------------------------------
+    # Exit-window logic (P3)
+    # ------------------------------------------------------------------
+
+    def _sell_exit_window_losers(self, market: MarketInfo, live: Live) -> None:
+        """Exit-only mode: sell any position currently at a loss (current < entry)."""
+        positions = self._positions_for_market(market)
+        for pos in positions:
+            if pos.direction == "UP":
+                current_price = self.last_market_odds.get("up_probability", 0.5)
+            else:
+                current_price = self.last_market_odds.get("down_probability", 0.5)
+
+            if pos.entry_price > 0 and current_price >= pos.entry_price:
+                continue  # profitable — let it ride to resolution
+
+            self.console.info(
+                f"Exit-window: selling losing {pos.direction} position "
+                f"(entry {pos.entry_price:.2f}, now {current_price:.2f})"
+            )
+            try:
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    self.execution_engine.sell_position(market, pos, current_price)
+                elif isinstance(self.execution_engine, OrderManager):
+                    self.execution_engine.sell_position(pos)
+            except Exception as exc:
+                self.console.warning(f"Exit-window sell failed: {exc}")
+
+        self._update_dashboard(live)
     def _market_exposure(self, market: MarketInfo) -> float:
         positions = self._positions_for_market(market)
         return sum(position.size * position.entry_price for position in positions)
@@ -858,14 +1238,38 @@ class BTC5MinBot(BaseBot):
     def _rotate_market(self) -> None:
         """Reset per-market state for the next market rotation."""
         # Unsubscribe from old tokens so prices don't bleed into the next market.
+        # Use unsubscribe() directly instead of subscribe("", "") to avoid
+        # sending invalid empty-string subscription messages that can disrupt
+        # the WebSocket connection.
         if self.polymarket_feed is not None and self.current_market is not None:
-            self.polymarket_feed.subscribe(token_id_yes="", token_id_no="")
+            old_ids = [
+                self.current_market.token_id_yes,
+                self.current_market.token_id_no,
+            ]
+            self.polymarket_feed.unsubscribe(old_ids)
         self.current_market = None
         self.current_market_entry_price = None
         self.current_market_exit_price = None
         self.skip_current_market = False
         self.order_failures_for_market = 0
         self._reset_trailing_stops()
+        self._signal_state = "NEUTRAL"
+        self._signal_confirming_from = "NEUTRAL"
+        # Reset display state so the dashboard doesn't show stale data from
+        # the previous market during the countdown to the next one.
+        self.last_decision = None
+        self.last_market_odds = {
+            "up_probability": 0.5,
+            "down_probability": 0.5,
+        }
+        self.last_orderbook_metrics = {
+            "imbalance": 0.5,
+            "spread": 0.0,
+            "midpoint": 0.5,
+            "bid_depth": 0.0,
+            "ask_depth": 0.0,
+            "pressure_ratio": 1.0,
+        }
     def _wait_for_resolution_window(self, market: MarketInfo) -> None:
         while self.is_running:
             seconds_since_close = (
@@ -905,12 +1309,44 @@ class BTC5MinBot(BaseBot):
             return
 
         if isinstance(self.execution_engine, OrderManager):
+            outcome = self._determine_outcome()
             open_positions = self.execution_engine.get_positions(market)
             if open_positions:
+                winning_dir = "UP" if outcome == "Up" else "DOWN"
+                total_pnl = 0.0
+                for pos in open_positions:
+                    if pos.direction == winning_dir:
+                        pnl = (1.0 - pos.entry_price) * pos.size
+                    else:
+                        pnl = -pos.entry_price * pos.size
+                    total_pnl += pnl
+                    # Record a synthetic sell trade for PnL tracking
+                    self.execution_engine._trades.append(
+                        Trade(
+                            order_id=f"resolution-{market.slug[:12]}",
+                            market_slug=market.slug,
+                            side="SELL",
+                            direction=pos.direction,
+                            size=pos.size,
+                            price=1.0 if pos.direction == winning_dir else 0.0,
+                            total_cost=pos.size * pos.entry_price,
+                            fee=0.0,
+                            timestamp=datetime.now(timezone.utc),
+                            is_paper=False,
+                        )
+                    )
+                if total_pnl >= 0:
+                    self.console.profit(
+                        f"Market resolved {outcome.upper()} — estimated PnL: ${total_pnl:.2f}"
+                    )
+                else:
+                    self.console.loss(
+                        f"Market resolved {outcome.upper()} — estimated PnL: ${total_pnl:.2f}"
+                    )
+            else:
                 self.console.info(
-                    "Market closed. Live settlement will finalize on Polymarket"
+                    f"Market resolved {outcome.upper()} — no open positions"
                 )
-
     def _determine_outcome(self) -> str:
         if (
             self.current_market_entry_price is None
@@ -978,37 +1414,28 @@ class BTC5MinBot(BaseBot):
         else:
             price_change_5min = 0.0
 
-        # Real-time UP/DOWN token prices from Polymarket WebSocket.
-        if self.polymarket_feed is not None:
-            up_price = self.polymarket_feed.get_up_price()
-            down_price = self.polymarket_feed.get_down_price()
-            # Update last_market_odds so trailing stops + strategy
-            # also see real-time prices.
-            if up_price > 0:
-                self.last_market_odds["up_probability"] = up_price
-                self.last_market_odds["down_probability"] = 1.0 - up_price
-            if down_price > 0:
-                self.last_market_odds["yes_price"] = up_price
-                self.last_market_odds["no_price"] = down_price
-        else:
-            up_price = self.last_market_odds.get("up_probability", 0.0)
-            down_price = self.last_market_odds.get("down_probability", 0.0)
+        # UP/DOWN prices for display.  The REST-derived last_market_odds
+        # (set by _extract_market_odds each tick) is the source of truth.
+        # The WS feed object is passed to DynamicStatusLine for real-time
+        # 4fps reads, with these values as the fallback.
+        up_price = self.last_market_odds.get("up_probability", 0.0)
+        down_price = self.last_market_odds.get("down_probability", 0.0)
 
         positions = []
         if self.current_market is not None:
             positions = self._positions_for_market(self.current_market)
 
-        trades = []
+        all_trades: list[Trade] = []
         total_pnl = 0.0
         win_rate = 0.0
         if isinstance(self.execution_engine, PaperTradingEngine):
-            trades = self.execution_engine.get_trade_history()
+            all_trades = self.execution_engine.get_trade_history()
             total_pnl = self.execution_engine.get_total_pnl()
             win_rate = self.execution_engine.get_win_rate()
         elif isinstance(self.execution_engine, OrderManager):
-            trades = self.execution_engine.get_trade_history()
+            all_trades = self.execution_engine.get_trade_history()
             # Calculate PnL and win rate from recorded live trades.
-            sell_trades = [t for t in trades if t.side == "SELL"]
+            sell_trades = [t for t in all_trades if t.side == "SELL"]
             if sell_trades:
                 total_pnl = sum(
                     (t.price * t.size) - t.total_cost for t in sell_trades
@@ -1016,6 +1443,13 @@ class BTC5MinBot(BaseBot):
                 wins = sum(1 for t in sell_trades if (t.price * t.size) > t.total_cost)
                 win_rate = (wins / len(sell_trades)) * 100.0
 
+        # Filter trades to the current market for the dashboard display.
+        # PnL and win_rate above remain cumulative (session-wide) by design.
+        if self.current_market is not None:
+            market_ids = {self.current_market.slug, self.current_market.question}
+            trades = [t for t in all_trades if t.market_slug in market_ids]
+        else:
+            trades = all_trades
         # Use cached balance helper for live mode (handles API failures gracefully).
         if isinstance(self.execution_engine, PaperTradingEngine):
             balance = self.execution_engine.get_balance().usdc_balance
@@ -1136,7 +1570,7 @@ class BTC5MinBot(BaseBot):
             "trades": trades,
             "total_pnl": total_pnl,
             "win_rate": win_rate,
-            "trades_today": len(trades),
+            "trades_today": len(all_trades),
             "balance": balance,
             "analysis_log": analysis_log,
             "log_entries": self.console.get_recent_logs(30),
@@ -1159,11 +1593,7 @@ class BTC5MinBot(BaseBot):
                 "min_balance_pct": self.settings.min_balance_pct,
                 "peak_balance": self._peak_balance,
             },
-            "command_buffer": (
-                self.command_input.get_buffer()
-                if self.command_input is not None
-                else ""
-            ),
+            "command_input": self.command_input,
         }
 
     def _update_dashboard(self, live: Live) -> None:

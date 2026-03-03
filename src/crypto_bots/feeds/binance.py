@@ -4,7 +4,7 @@ import logging
 import threading
 from collections import deque
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from binance import Client, ThreadedWebsocketManager
 
@@ -124,7 +124,7 @@ class BinanceFeed(BaseFeed):
                 "Could not load historical prices — indicators will need a few minutes to warm up"
             )
 
-    def _handle_kline(self, msg: dict) -> None:
+    def _handle_kline(self, msg: dict[str, Any]) -> None:
         """Handle incoming kline WebSocket message."""
         if msg.get("e") == "error":
             logger.error("WebSocket error: %s", msg.get("m", "unknown"))

@@ -188,7 +188,7 @@ class CryptoPriceFeed:
                 on_close=self._on_close,
             )
 
-    def _on_open(self, ws: websocket.WebSocket) -> None:
+    def _on_open(self, ws: websocket.WebSocketApp) -> None:
         self._reconnect_count = 0
         logger.info("CryptoPriceFeed connected to RTDS")
         sub_msg = json.dumps(
@@ -212,7 +212,7 @@ class CryptoPriceFeed:
         self._ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
         self._ping_thread.start()
 
-    def _on_message(self, ws: websocket.WebSocket, message: str) -> None:
+    def _on_message(self, ws: websocket.WebSocketApp, message: str) -> None:
         if message == "PONG":
             return
         try:
@@ -235,14 +235,14 @@ class CryptoPriceFeed:
                         self._last_update = now
                         self._price_history.append((now, value))
 
-    def _on_error(self, ws: websocket.WebSocket, error: Exception) -> None:
+    def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
             self._rate_limited = True
         logger.warning("CryptoPriceFeed WS error: %s", error)
 
     def _on_close(
         self,
-        ws: websocket.WebSocket,
+        ws: websocket.WebSocketApp,
         close_status_code: int | None,
         close_msg: str | None,
     ) -> None:

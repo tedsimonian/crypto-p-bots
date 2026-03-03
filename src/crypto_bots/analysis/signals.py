@@ -11,6 +11,7 @@ class SignalEngine:
     ORDERBOOK_WEIGHT: float = 0.35
     ODDS_WEIGHT: float = 0.30
     DECISION_THRESHOLD: float = 0.20
+    REVERSION_WEIGHT: float = 0.15
 
     def __init__(self, console: BotConsole, min_edge: float = 0.10):
         self.console: BotConsole = console
@@ -21,6 +22,7 @@ class SignalEngine:
         indicators: dict[str, float],
         orderbook_metrics: dict[str, float],
         market_odds: dict[str, float],
+        time_remaining_seconds: int = 300,
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
@@ -37,10 +39,15 @@ class SignalEngine:
             market_odds,
         )
 
+        reversion_signal, reversion_note = self._mean_reversion_signal(
+            market_odds, indicators, time_remaining_seconds
+        )
+
         combined_score = (
             self.MOMENTUM_WEIGHT * momentum_signal
             + self.ORDERBOOK_WEIGHT * orderbook_signal
             + self.ODDS_WEIGHT * market_signal
+            + self.REVERSION_WEIGHT * reversion_signal
         )
         combined_score = self._clamp(combined_score)
 
@@ -73,10 +80,17 @@ class SignalEngine:
                 confidence=abs(market_signal),
                 timestamp=timestamp,
             ),
+            Signal(
+                name="mean_reversion",
+                value=reversion_signal,
+                confidence=abs(reversion_signal),
+                timestamp=timestamp,
+            ),
         ]
 
         reason = (
             f"{momentum_note}. {orderbook_note}. {market_note}. "
+            f"{reversion_note}. "
             f"Overall score is {combined_score:+.2f}, so action is {action}."
         )
 
@@ -197,6 +211,48 @@ class SignalEngine:
             note = f"Market odds are close to our view ({technical_up_probability:.0%} vs market {market_up_probability:.0%})"
 
         return odds_score, edge_up, edge_down, note
+
+    def _mean_reversion_signal(
+        self,
+        market_odds: dict[str, float],
+        indicators: dict[str, float],
+        time_remaining_seconds: int,
+    ) -> tuple[float, str]:
+        """Contrarian signal at price extremes in early window.
+
+        Fires when: market deviates > 0.20 from 0.50, we're in the first
+        2 minutes (> 180s remaining), and momentum has stalled (|ROC| < 0.02).
+        """
+        market_up = float(
+            market_odds.get(
+                "up_probability",
+                market_odds.get("yes_price", market_odds.get("up_price", 0.5)),
+            )
+        )
+        market_up = self._clamp(market_up, minimum=0.0, maximum=1.0)
+        deviation = market_up - 0.50
+        roc = float(indicators.get("roc_5", 0.0))
+
+        # Gate 1: must be in first 2 minutes of window
+        if time_remaining_seconds < 180:
+            return 0.0, "Reversion: outside early window"
+
+        # Gate 2: market price must be extreme (> 0.20 from midpoint)
+        if abs(deviation) < 0.20:
+            return 0.0, f"Reversion: deviation {deviation:+.2f} not extreme"
+
+        # Gate 3: momentum must be stalled
+        if abs(roc) >= 0.02:
+            return 0.0, f"Reversion: momentum still active (ROC {roc:+.3f}%)"
+
+        # Contrarian score: positive deviation → sell UP (negative score)
+        score = self._clamp(-deviation * 2.0)
+        side = "DOWN" if deviation > 0 else "UP"
+        note = (
+            f"Reversion: extreme {deviation:+.2f}, stalled momentum → "
+            f"contrarian {side} (score {score:+.2f})"
+        )
+        return score, note
 
     @staticmethod
     def _clamp(value: float, minimum: float = -1.0, maximum: float = 1.0) -> float:

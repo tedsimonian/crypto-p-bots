@@ -58,6 +58,10 @@ class PolymarketFeed:
         self._token_id_yes: str = ""
         self._token_id_no: str = ""
 
+        # Subscription state tracking — detect silent subscribe failures
+        self._subscribe_pending: bool = False
+        self._subscribe_sent_at: float = 0.0  # monotonic timestamp
+
         # Latest prices — updated on every best_bid_ask / price_change / book
         self._best_bid_yes: float = 0.0
         self._best_ask_yes: float = 0.0
@@ -73,6 +77,7 @@ class PolymarketFeed:
         self._last_trade_price: float = 0.0
         self._last_trade_side: str = ""
         self._last_trade_size: float = 0.0
+        self._last_price_update: float = 0.0  # monotonic timestamp of last price event
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -99,13 +104,100 @@ class PolymarketFeed:
             self._book_bids = []
             self._book_asks = []
             self._last_trade_price = 0.0
+            self._last_price_update = 0.0
 
         # Dynamic re-subscription if already connected
         if self._ws is not None and self._ws.sock and self._ws.sock.connected:
             if old_yes or old_no:
                 self._send_unsubscribe([old_yes, old_no])
             self._send_subscribe([token_id_yes, token_id_no])
+            self._subscribe_pending = False
+            self._subscribe_sent_at = time.monotonic()
+        else:
+            # WS not connected — mark as pending so ensure_subscribed() can retry
+            self._subscribe_pending = True
+            logger.warning(
+                "Polymarket WS not connected during subscribe for %s / %s — "
+                "subscription is pending and will be sent when connection is available",
+                token_id_yes[:16], token_id_no[:16],
+            )
 
+    def unsubscribe(self, asset_ids: list[str]) -> None:
+        """Unsubscribe from the given asset IDs and clear cached data.
+
+        Use this when rotating away from a market without immediately
+        subscribing to a new one.  Unlike ``subscribe()``, this does NOT
+        send a follow-up subscribe message for empty token IDs.
+        """
+        with self._lock:
+            self._token_id_yes = ""
+            self._token_id_no = ""
+            self._best_bid_yes = 0.0
+            self._best_ask_yes = 0.0
+            self._best_bid_no = 0.0
+            self._best_ask_no = 0.0
+            self._book_bids = []
+            self._book_asks = []
+            self._last_trade_price = 0.0
+            self._last_price_update = 0.0
+
+        self._subscribe_pending = False
+        self._subscribe_sent_at = 0.0
+
+        if self._ws is not None and self._ws.sock and self._ws.sock.connected:
+            self._send_unsubscribe(asset_ids)
+
+    def ensure_subscribed(self) -> bool:
+        """Verify the WS subscription is active; retry if pending or stale.
+
+        Call this periodically from the trading loop to catch silent
+        subscribe failures.  Returns True if the subscription appears
+        healthy, False if a re-subscribe was attempted.
+        """
+        yes_id = self._token_id_yes
+        no_id = self._token_id_no
+        if not yes_id and not no_id:
+            return True  # nothing to subscribe to
+
+        ws_up = (
+            self._ws is not None
+            and self._ws.sock is not None
+            and self._ws.sock.connected
+        )
+
+        # Case 1: Subscribe was pending because WS wasn't connected
+        if self._subscribe_pending and ws_up:
+            logger.info(
+                "Polymarket WS now connected — sending pending subscription"
+            )
+            self._send_subscribe([yes_id, no_id])
+            self._subscribe_pending = False
+            self._subscribe_sent_at = time.monotonic()
+            return False
+
+        # Case 2: Subscribe was sent but no data arrived within 10 seconds
+        if (
+            not self._subscribe_pending
+            and self._subscribe_sent_at > 0
+            and ws_up
+        ):
+            elapsed = time.monotonic() - self._subscribe_sent_at
+            age = self.price_data_age()
+            if elapsed > 10.0 and age > 10.0:
+                logger.warning(
+                    "No price data %0.fs after subscribe — re-subscribing",
+                    elapsed,
+                )
+                self._send_subscribe([yes_id, no_id])
+                self._subscribe_sent_at = time.monotonic()
+                return False
+
+        return True
+
+    def get_subscribed_tokens(self) -> tuple[str, str]:
+        """Return the currently subscribed (token_id_yes, token_id_no)."""
+        with self._lock:
+            return self._token_id_yes, self._token_id_no
     def start(self) -> None:
         """Open the WebSocket connection in a background thread."""
         if self._thread is not None and self._thread.is_alive():
@@ -158,6 +250,16 @@ class PolymarketFeed:
             if self._best_bid_no > 0:
                 return self._best_bid_no
             return 0.0
+
+    def price_data_age(self) -> float:
+        """Seconds since the last price update from the WebSocket.
+
+        Returns ``float('inf')`` if no price data has ever been received.
+        """
+        with self._lock:
+            if self._last_price_update <= 0:
+                return float("inf")
+            return time.monotonic() - self._last_price_update
 
     def get_best_bid_ask_yes(self) -> tuple[float, float]:
         """Return ``(best_bid, best_ask)`` for the YES token."""
@@ -230,19 +332,21 @@ class PolymarketFeed:
                 on_close=self._on_close,
             )
 
-    def _on_open(self, ws: websocket.WebSocket) -> None:
+    def _on_open(self, ws: websocket.WebSocketApp) -> None:
         logger.info("Polymarket WS connected")
         ids = [self._token_id_yes, self._token_id_no]
         ids = [i for i in ids if i]
         if ids:
             self._send_subscribe(ids)
+            self._subscribe_pending = False
+            self._subscribe_sent_at = time.monotonic()
         self._reconnect_count = 0
         self._rate_limited = False
         # Start heartbeat thread
         self._ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
         self._ping_thread.start()
 
-    def _on_message(self, ws: websocket.WebSocket, message: str) -> None:
+    def _on_message(self, ws: websocket.WebSocketApp, message: str) -> None:
         if message == "PONG":
             return
         try:
@@ -268,14 +372,14 @@ class PolymarketFeed:
             self._handle_price_change(data)
         elif event_type == "last_trade_price":
             self._handle_last_trade(data)
-    def _on_error(self, ws: websocket.WebSocket, error: Exception) -> None:
+    def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
             self._rate_limited = True
         logger.warning("Polymarket WS error: %s", error)
 
     def _on_close(
         self,
-        ws: websocket.WebSocket,
+        ws: websocket.WebSocketApp,
         close_status_code: int | None,
         close_msg: str | None,
     ) -> None:
@@ -339,9 +443,11 @@ class PolymarketFeed:
             if asset_id == self._token_id_yes:
                 self._best_bid_yes = best_bid
                 self._best_ask_yes = best_ask
+                self._last_price_update = time.monotonic()
             elif asset_id == self._token_id_no:
                 self._best_bid_no = best_bid
                 self._best_ask_no = best_ask
+                self._last_price_update = time.monotonic()
 
     def _handle_book(self, data: dict[str, Any]) -> None:
         asset_id = data.get("asset_id", "")
@@ -362,11 +468,13 @@ class PolymarketFeed:
                     self._best_bid_yes = best_bid
                 if best_ask > 0:
                     self._best_ask_yes = best_ask
+                self._last_price_update = time.monotonic()
             elif asset_id == self._token_id_no:
                 if best_bid > 0:
                     self._best_bid_no = best_bid
                 if best_ask > 0:
                     self._best_ask_no = best_ask
+                self._last_price_update = time.monotonic()
 
     def _handle_price_change(self, data: dict[str, Any]) -> None:
         changes = data.get("price_changes", [])
@@ -380,11 +488,13 @@ class PolymarketFeed:
                         self._best_bid_yes = best_bid
                     if best_ask > 0:
                         self._best_ask_yes = best_ask
+                    self._last_price_update = time.monotonic()
                 elif asset_id == self._token_id_no:
                     if best_bid > 0:
                         self._best_bid_no = best_bid
                     if best_ask > 0:
                         self._best_ask_no = best_ask
+                    self._last_price_update = time.monotonic()
 
     def _handle_last_trade(self, data: dict[str, Any]) -> None:
         with self._lock:

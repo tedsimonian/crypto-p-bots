@@ -392,7 +392,7 @@ class PaperTradingEngine:
                 size=new_size,
                 entry_price=avg_price,
                 current_price=actual_price,
-                unrealized_pnl=(1.0 - avg_price) * new_size,
+                unrealized_pnl=0.0,
                 direction=direction,
             )
         else:
@@ -404,7 +404,7 @@ class PaperTradingEngine:
                 size=size,
                 entry_price=actual_price,
                 current_price=actual_price,
-                unrealized_pnl=(1.0 - actual_price) * size,
+                unrealized_pnl=0.0,
                 direction=direction,
             )
 
@@ -434,3 +434,33 @@ class PaperTradingEngine:
             status="FILLED",
             timestamp=now,
         )
+
+    def update_position_prices(
+        self, market_slug: str, up_price: float, dn_price: float
+    ) -> None:
+        """Update current_price and unrealized_pnl for open positions on a market.
+
+        Called each tick from the bot loop so that paper positions reflect
+        live market prices instead of stale entry-time values.
+
+        Args:
+            market_slug: The market slug to update positions for.
+            up_price: Current YES (UP) token price.
+            dn_price: Current NO (DOWN) token price.
+        """
+        for (slug, side), pos in self._positions.items():
+            if slug != market_slug:
+                continue
+            price = up_price if side == "YES" else dn_price
+            if price <= 0:
+                continue
+            self._positions[(slug, side)] = Position(
+                token_id=pos.token_id,
+                market_slug=pos.market_slug,
+                side=pos.side,
+                size=pos.size,
+                entry_price=pos.entry_price,
+                current_price=price,
+                unrealized_pnl=(price - pos.entry_price) * pos.size,
+                direction=pos.direction,
+            )

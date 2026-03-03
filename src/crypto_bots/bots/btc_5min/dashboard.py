@@ -1,5 +1,9 @@
 """BTC 5-minute bot dashboard with Rich-based terminal UI.
 
+The layout is constrained to the terminal height so the user never
+needs to scroll.  Logs are tailed — only the newest entries that fit
+are shown.
+
 Layout (every section has a fixed or ratio size — nothing shifts):
 
     ┌──────────────────── Status ─────────────────────────┐  size 6
@@ -8,12 +12,13 @@ Layout (every section has a fixed or ratio size — nothing shifts):
     │ signals …                                            │
     │ PnL │ Win Rate │ Trades │ Balance                    │
     ├────────────────┬─────────────────────────────────────┤
-    │ Positions      │ Trades                              │  size 10
+    │ Positions      │ Trades                              │  size 14
     ├────────────────┴─────────────────────────────────────┤
-    │ Logs (scrolling activity feed)                       │  ratio 1 (fills)
+    │ Logs (tailed activity feed)                          │  ratio 1 (fills)
     ├────────────────┬─────────────────────────────────────┤
     │ Configuration  │ Analysis                            │  size 12
     └────────────────┴─────────────────────────────────────┘
+    │ > command input                                      │  size 1
 """
 
 from __future__ import annotations
@@ -105,11 +110,17 @@ class DynamicStatusLine:
         text.append(f"BTC ${btc:,.2f} ", style="bold white")
         text.append(f"{trend} {pc:+.2f}%", style=pc_style)
 
-        # UP / DOWN prices — read from live feed at 4fps, fall back to snapshot
+        # UP / DOWN prices — prefer live WS feed (4fps), fall back to
+        # REST-derived snapshot values when WS data is stale (>15s old).
         poly_feed = s.get("polymarket_feed")
         up_p = 0.0
         dn_p = 0.0
-        if poly_feed is not None:
+        ws_fresh = (
+            poly_feed is not None
+            and hasattr(poly_feed, "price_data_age")
+            and poly_feed.price_data_age() < 15.0
+        )
+        if ws_fresh and poly_feed is not None:
             up_p = poly_feed.get_up_price()
             dn_p = poly_feed.get_down_price()
         if up_p == 0.0:
@@ -171,6 +182,34 @@ class DynamicStatusLine:
         return f"{sec}s left" if m == 0 else f"{m}m {sec:02d}s left"
 
 
+class DynamicCommandInput:
+    """Command input bar rendered on every Rich Live frame.
+
+    Reads the keystroke buffer directly from the ``CommandInput`` object
+    at render time (4 fps) so typed characters appear instantly instead of
+    waiting for the next bot-loop tick.
+    """
+
+    def __init__(self, command_input: Any) -> None:
+        self._command_input = command_input
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        buf = ""
+        if self._command_input is not None:
+            buf = self._command_input.get_buffer()
+
+        text = Text()
+        text.append(" > ", style="bold cyan")
+        if buf:
+            text.append(buf, style="bold white")
+        else:
+            text.append("type a command (help for options)", style="dim")
+        text.append("\u2588", style="bold white")  # block cursor
+
+        yield from text.__rich_console__(console, options)
+
 # -----------------------------------------------------------------------
 # Dashboard
 # -----------------------------------------------------------------------
@@ -187,14 +226,40 @@ class BotDashboard:
     # ------------------------------------------------------------------ #
 
     def render(self, state: Dict[str, Any]) -> RenderableType:
-        root = Layout(name="root")
+        # Constrain layout to terminal height so the user never has to scroll.
+        term_height = self.console.console.height
+
+        status_h = 6
+        data_h = 14
+        bottom_h = 12
+        command_h = 1
+        fixed = status_h + data_h + bottom_h + command_h  # 33
+
+        # On very small terminals, shrink bottom_row and data_row so logs
+        # still get at least a few lines.
+        min_log_h = 5  # 3 content + 2 panel border
+        if term_height < fixed + min_log_h:
+            overshoot = fixed + min_log_h - term_height
+            # Reduce bottom first (config/analysis are least urgent)
+            reduce_bottom = min(overshoot, bottom_h - 4)
+            bottom_h -= reduce_bottom
+            overshoot -= reduce_bottom
+            if overshoot > 0:
+                reduce_data = min(overshoot, data_h - 4)
+                data_h -= reduce_data
+
+        root = Layout(name="root", size=term_height)
         root.split_column(
-            Layout(name="status", size=6),
-            Layout(name="data_row", size=14),
+            Layout(name="status", size=status_h),
+            Layout(name="data_row", size=data_h),
             Layout(name="logs"),  # ratio=1 fills remaining
-            Layout(name="bottom_row", size=12),
-            Layout(name="command", size=1),
+            Layout(name="bottom_row", size=bottom_h),
+            Layout(name="command", size=command_h),
         )
+
+        # How many log lines fit in the remaining space (minus panel border)
+        log_panel_h = term_height - status_h - data_h - bottom_h - command_h
+        max_log_lines = max(1, log_panel_h - 2)
 
         # Status — dynamic countdown + BTC + Up/Down + signals + summary
         root["status"].update(
@@ -212,8 +277,8 @@ class BotDashboard:
         root["data_row"]["positions"].update(self._render_positions(state))
         root["data_row"]["trades"].update(self._render_trades(state))
 
-        # Logs — scrolling activity feed
-        root["logs"].update(self._render_logs(state))
+        # Logs — tailed scrolling activity feed
+        root["logs"].update(self._render_logs(state, max_lines=max_log_lines))
 
         # Config | Analysis — split view
         root["bottom_row"].split_row(
@@ -299,11 +364,15 @@ class BotDashboard:
         return Panel(tbl, title="[bold cyan]Trades[/bold cyan]")
 
     # ------------------------------------------------------------------ #
-    # Logs (scrolling activity feed)
+    # Logs (tailed activity feed)
     # ------------------------------------------------------------------ #
 
-    def _render_logs(self, state: Dict[str, Any]) -> Panel:
+    def _render_logs(self, state: Dict[str, Any], max_lines: int = 10) -> Panel:
         log_entries: list[tuple[str, str, str]] = state.get("log_entries", [])
+
+        # Tail: keep only the entries that fit so newest are always visible.
+        if len(log_entries) > max_lines:
+            log_entries = log_entries[-max_lines:]
 
         content = Text()
         if not log_entries:
@@ -433,13 +502,5 @@ class BotDashboard:
     # Command input prompt
     # ------------------------------------------------------------------ #
 
-    def _render_command_input(self, state: Dict[str, Any]) -> Text:
-        buf = state.get("command_buffer", "")
-        text = Text()
-        text.append(" > ", style="bold cyan")
-        if buf:
-            text.append(buf, style="bold white")
-        else:
-            text.append("type a command (help for options)", style="dim")
-        text.append("\u2588", style="bold white")  # block cursor
-        return text
+    def _render_command_input(self, state: Dict[str, Any]) -> DynamicCommandInput:
+        return DynamicCommandInput(state.get("command_input"))

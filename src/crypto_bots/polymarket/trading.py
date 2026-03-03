@@ -78,7 +78,7 @@ class OrderManager:
         size_est = amount / price if price > 0 else 0
         self._trades.append(Trade(
             order_id=response.order_id,
-            market_slug=market.question,
+            market_slug=market.slug,
             side=BUY,
             direction="UP",
             size=size_est,
@@ -110,7 +110,7 @@ class OrderManager:
         size_est = amount / price if price > 0 else 0
         self._trades.append(Trade(
             order_id=response.order_id,
-            market_slug=market.question,
+            market_slug=market.slug,
             side=BUY,
             direction="DOWN",
             size=size_est,
@@ -223,9 +223,12 @@ class OrderManager:
 
     def get_positions(self, market: MarketInfo) -> list[Position]:
         positions: list[Position] = []
-        token_ids = [market.token_id_yes, market.token_id_no]
+        token_to_direction = {
+            market.token_id_yes: "UP",
+            market.token_id_no: "DOWN",
+        }
 
-        for token_id in token_ids:
+        for token_id in token_to_direction:
             self._wait_for_rate_limit()
             try:
                 raw_balance = self.client.get_balance_allowance(
@@ -247,19 +250,42 @@ class OrderManager:
             current_price = self._safe_float(
                 self.client.get_price(token_id, SELL).get("price", 0.0)
             )
+            # Look up actual entry price from recorded trades.
+            direction = token_to_direction[token_id]
+            avg_entry = self._avg_entry_price(market.slug, direction)
+            entry_price = avg_entry if avg_entry is not None else current_price
+            unrealized_pnl = (current_price - entry_price) * size
+
             positions.append(
                 Position(
                     token_id=token_id,
                     market_slug=market.slug,
                     side="BUY",
                     size=size,
-                    entry_price=current_price,
+                    entry_price=entry_price,
                     current_price=current_price,
-                    unrealized_pnl=0.0,
+                    unrealized_pnl=unrealized_pnl,
+                    direction=direction,
                 )
             )
 
         return positions
+
+    def _avg_entry_price(self, market_slug: str, direction: str) -> float | None:
+        """Compute weighted average entry price from recorded buy trades."""
+        buys = [
+            t for t in self._trades
+            if t.market_slug == market_slug
+            and t.direction == direction
+            and t.side == BUY
+        ]
+        if not buys:
+            return None
+        total_cost = sum(t.total_cost for t in buys)
+        total_size = sum(t.size for t in buys)
+        if total_size <= 0:
+            return None
+        return total_cost / total_size
 
     def _wait_for_rate_limit(self) -> None:
         wait_if_needed = getattr(self.rate_limiter, "wait_if_needed", None)
