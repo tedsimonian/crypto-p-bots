@@ -355,7 +355,7 @@ def start(
 
     settings = Settings(**kwargs)
     console = BotConsole(verbose=settings.verbose)
-    setup_logging(settings.verbose, console=console.console)
+    setup_logging(settings.verbose, console=console.console, bot_console=console)
 
     # Validate settings
     try:

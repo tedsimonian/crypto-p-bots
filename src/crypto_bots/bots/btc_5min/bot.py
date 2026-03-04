@@ -106,6 +106,7 @@ class BTC5MinBot(BaseBot):
         self._peak_balance: float = 0.0  # high-water mark for min_balance_pct
         self._hard_loss_triggered: str = ""  # reason or empty
         self._last_known_balance: float = 0.0  # cached for API failure fallback
+        self._balance_cache_time: float = 0.0  # monotonic timestamp of last successful fetch
 
         # Interactive command system
         self.command_input: CommandInput | None = None
@@ -2400,12 +2401,11 @@ class BTC5MinBot(BaseBot):
             if total_pnl < 0:
                 loss_amount = abs(total_pnl)
         elif isinstance(self.execution_engine, OrderManager):
-            try:
-                current_balance = self.execution_engine.get_balance().usdc_balance
-                if self._starting_balance > 0 and current_balance < self._starting_balance:
-                    loss_amount = self._starting_balance - current_balance
-            except Exception:
+            current_balance = self._get_current_balance()
+            if current_balance <= 0:
                 return  # can't check right now, skip
+            if self._starting_balance > 0 and current_balance < self._starting_balance:
+                loss_amount = self._starting_balance - current_balance
 
         if loss_amount <= 0:
             return
@@ -2448,15 +2448,27 @@ class BTC5MinBot(BaseBot):
 
         Caches the last successful balance so transient API failures
         don't return $0.00 and trigger false min-balance shutdowns.
+        Results are cached for up to 5 seconds to reduce API pressure.
         """
+        _BALANCE_CACHE_TTL = 5.0  # seconds
+
         if isinstance(self.execution_engine, PaperTradingEngine):
             balance = self.execution_engine.get_balance().usdc_balance
             self._last_known_balance = balance
+            self._balance_cache_time = time.monotonic()
             return balance
         if isinstance(self.execution_engine, OrderManager):
+            # Return cached value if still fresh
+            now = time.monotonic()
+            if (
+                self._last_known_balance > 0
+                and (now - self._balance_cache_time) < _BALANCE_CACHE_TTL
+            ):
+                return self._last_known_balance
             try:
                 balance = self.execution_engine.get_balance().usdc_balance
                 self._last_known_balance = balance
+                self._balance_cache_time = now
                 return balance
             except Exception:
                 if self._last_known_balance > 0:
