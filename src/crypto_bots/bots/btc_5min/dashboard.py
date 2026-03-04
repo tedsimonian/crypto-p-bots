@@ -270,6 +270,7 @@ class DynamicStatusLine:
                 orderbook_metrics=orderbook_metrics,
                 market_odds=market_odds,
                 time_remaining_seconds=time_remaining,
+                ml_signal=s.get("ml_status", {}).get("last_prediction", 0.0),
             )
             return [
                 {"name": sig.name, "value": sig.value, "confidence": sig.confidence}
@@ -603,8 +604,31 @@ class BotDashboard:
 
     def _render_analysis(self, state: Dict[str, Any]) -> Panel:
         analysis_log: List[str] = state.get("analysis_log", [])
+        ml = state.get("ml_status", {})
 
         content = Text()
+        
+        # ML Status Line
+        if ml:
+            is_warm = ml.get("is_warm", False)
+            trained = ml.get("trained_count", 0)
+            threshold = ml.get("warmup_threshold", 200)
+            last_pred = ml.get("last_prediction", 0.0)
+            total_resolved = ml.get("total_markets", 0)
+            
+            if ml.get("is_anomaly", False):
+                ml_text = "ML STATUS: [ANOMALY DETECTED] \u26a0\ufe0f (Signal Suppressed)"
+                ml_style = "bold red"
+            elif is_warm:
+                ml_text = f"ML ACTIVE: score {last_pred:+.2f} | trained on {trained} markets"
+                ml_style = "bold green"
+            else:
+                ml_text = f"ML WARMING UP: {total_resolved}/{threshold} markets collected"
+                ml_style = "bold yellow"
+            
+            content.append(ml_text + "\n", style=ml_style)
+            content.append("\u2500" * (len(ml_text)) + "\n", style="dim")
+
         if not analysis_log:
             content.append("Waiting for analysis data\u2026", style="dim")
         else:

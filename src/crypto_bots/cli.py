@@ -86,6 +86,18 @@ def start(
         ),
         rich_help_panel="Trade Sizing",
     ),
+    decision_threshold: float = typer.Option(
+        0.30,
+        "--decision-threshold",
+        "-T",
+        envvar="DECISION_THRESHOLD",
+        help=(
+            "Combined signal score threshold required before a buy signal "
+            "is triggered. Higher = more selective. [value: 0-1 decimal, "
+            "e.g. 0.30 = 30% conviction required]"
+        ),
+        rich_help_panel="Trade Sizing",
+    ),
     # ── Risk Management ──────────────────────────────────────────────
     trailing_stop_loss: Optional[float] = typer.Option(
         None,
@@ -216,6 +228,35 @@ def start(
         ),
         rich_help_panel="Take Profit",
     ),
+    # ── Machine Learning ──────────────────────────────────────────────
+    ml: bool = typer.Option(
+        True,
+        "--ml/--no-ml",
+        envvar="ML_ENABLED",
+        help="Enable ML-assisted signal filtering. [default: on]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_weight: float = typer.Option(
+        0.20,
+        "--ml-weight",
+        envvar="ML_WEIGHT",
+        help="Influence of ML signal (blended with others). [default: 0.20]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_window: int = typer.Option(
+        500,
+        "--ml-window",
+        envvar="ML_WINDOW_SIZE",
+        help="Number of markets to use for rolling retrain. [default: 500]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_warmup: int = typer.Option(
+        200,
+        "--ml-warmup",
+        envvar="ML_WARMUP",
+        help="Minimum markets required before ML is active. [default: 200]",
+        rich_help_panel="Machine Learning",
+    ),
 ) -> None:
     """Start a trading bot with specified configuration."""
 
@@ -240,6 +281,7 @@ def start(
         heartbeat_interval=env_settings.heartbeat_interval,
         poll_interval=env_settings.poll_interval,
         max_position_per_market=max_position,
+        decision_threshold=decision_threshold,
         trailing_stop_loss_pct=trailing_stop_loss,
         trailing_stop_win_pct=trailing_stop_win,
         profit_reinvest_pct=reinvest_pct,
@@ -249,6 +291,10 @@ def start(
         min_balance=min_balance,
         min_balance_pct=min_balance_pct,
         max_order_failures=max_order_failures,
+        ml_enabled=ml,
+        ml_weight=ml_weight,
+        ml_window_size=ml_window,
+        ml_warmup=ml_warmup,
         take_profit_pct=take_profit,
         take_profit_pct_final=take_profit_final,
         take_profit_partial_pct=take_profit_partial,
@@ -276,9 +322,11 @@ def start(
         f"[bold cyan]Max Position:[/bold cyan] {format_usd(settings.max_position_per_market)}\n"
         f"[bold cyan]Reinvest:[/bold cyan] {settings.profit_reinvest_pct:.0f}% of profits\n"
         f"[bold cyan]Min Edge:[/bold cyan] {settings.min_edge:.2%}\n"
+        f"[bold cyan]Decision Threshold:[/bold cyan] {settings.decision_threshold:.2f}\n"
         f"[bold cyan]Trailing Stop Loss:[/bold cyan] {tsl_text}\n"
         f"[bold cyan]Trailing Stop Win:[/bold cyan] {tsw_text}\n"
         f"[bold cyan]Hard Loss Limit:[/bold cyan] {_hard_loss_text(settings)}\n"
+        f"[bold cyan]ML Assisted:[/bold cyan] {'YES' if settings.ml_enabled else 'NO'} (weight {settings.ml_weight})\n"
         f"[bold cyan]Risk Rule:[/bold cyan] {_risk_rule_text(settings)}\n"
         f"[bold cyan]Min Balance:[/bold cyan] {_min_balance_text(settings)}\n"
         f"[bold cyan]Take Profit:[/bold cyan] {_take_profit_text(settings)}"

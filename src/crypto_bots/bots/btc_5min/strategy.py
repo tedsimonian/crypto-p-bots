@@ -31,8 +31,10 @@ class BTC5MinStrategy:
         orderbook_metrics: dict[str, float],
         market_odds: dict[str, float],
         time_remaining_seconds: int = 300,
+        ml_signal: float = 0.0,
     ) -> StrategyDecision:
         return self.signal_engine.evaluate(
             indicators, orderbook_metrics, market_odds,
             time_remaining_seconds=time_remaining_seconds,
+            ml_signal=ml_signal,
         )

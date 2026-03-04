@@ -12,6 +12,7 @@ class SignalEngine:
     ODDS_WEIGHT: float = 0.30
     DECISION_THRESHOLD: float = 0.20
     REVERSION_WEIGHT: float = 0.15
+    ML_WEIGHT: float = 0.20
 
     def __init__(self, console: BotConsole, min_edge: float = 0.10):
         self.console: BotConsole = console
@@ -23,6 +24,7 @@ class SignalEngine:
         orderbook_metrics: dict[str, float],
         market_odds: dict[str, float],
         time_remaining_seconds: int = 300,
+        ml_signal: float = 0.0,
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
@@ -48,6 +50,7 @@ class SignalEngine:
             + self.ORDERBOOK_WEIGHT * orderbook_signal
             + self.ODDS_WEIGHT * market_signal
             + self.REVERSION_WEIGHT * reversion_signal
+            + (self.ML_WEIGHT * ml_signal if ml_signal != 0.0 else 0.0)
         )
         combined_score = self._clamp(combined_score)
 
@@ -86,11 +89,18 @@ class SignalEngine:
                 confidence=abs(reversion_signal),
                 timestamp=timestamp,
             ),
+            Signal(
+                name="ml_prediction",
+                value=ml_signal,
+                confidence=abs(ml_signal),
+                timestamp=timestamp,
+            ),
         ]
 
+        ml_note = f"ML signal: {ml_signal:+.2f}. " if ml_signal != 0.0 else ""
         reason = (
             f"{momentum_note}. {orderbook_note}. {market_note}. "
-            f"{reversion_note}. "
+            f"{reversion_note}. {ml_note}"
             f"Overall score is {combined_score:+.2f}, so action is {action}."
         )
 
@@ -102,13 +112,17 @@ class SignalEngine:
         """Trend-following momentum signal for 5-min binary markets.
 
         Uses window-based data (BTC position relative to beat price, short/
-        long averages, rate of change).  Higher scores = bullish = BUY_UP.
+        long averages, rate of change, BB bands, VWAP).
+        Higher scores = bullish = BUY_UP.
         """
         rsi = float(indicators.get("rsi_14", 50.0))
         ema_short = float(indicators.get("ema_9", 0.0))
         ema_long = float(indicators.get("ema_21", 0.0))
         close_price = float(indicators.get("close", 0.0))
         roc = float(indicators.get("roc_5", 0.0))
+        bb_upper = float(indicators.get("bb_upper", 0.0))
+        bb_lower = float(indicators.get("bb_lower", 0.0))
+        vwap = float(indicators.get("vwap", 0.0))
 
         # Position component: BTC above beat → bullish (trend-following).
         # rsi_14 is repurposed as a 0-100 window position score.
@@ -141,8 +155,24 @@ class SignalEngine:
         elif roc < -0.05:
             roc_component = max(-0.5, roc * 5.0)  # -0.1% → -0.5
 
+        # Bollinger Band %B component: price position within bands.
+        bb_component = 0.0
+        if bb_upper > bb_lower > 0 and close_price > 0:
+            bb_pct_b = (close_price - bb_lower) / (bb_upper - bb_lower)
+            if bb_pct_b > 0.8:
+                bb_component = 0.3   # near upper band → bullish continuation
+            elif bb_pct_b < 0.2:
+                bb_component = -0.3  # near lower band → bearish continuation
+
+        # VWAP distance: price above VWAP = institutional buying pressure.
+        vwap_component = 0.0
+        if vwap > 0 and close_price > 0:
+            vwap_dist = (close_price - vwap) / vwap * 100.0
+            vwap_component = max(-0.2, min(0.2, vwap_dist * 2.0))
+
         momentum_score = self._clamp(
             position_component + trend_component + roc_component
+            + bb_component + vwap_component
         )
 
         direction = (
@@ -154,7 +184,8 @@ class SignalEngine:
         )
         note = (
             f"Window momentum {direction} "
-            f"(pos {rsi:.0f}, trend {trend_component:+.1f}, roc {roc:+.2f}%)"
+            f"(pos {rsi:.0f}, trend {trend_component:+.1f}, roc {roc:+.2f}%"
+            f", bb {bb_component:+.1f}, vwap {vwap_component:+.1f})"
         )
         return momentum_score, note
 
@@ -162,6 +193,8 @@ class SignalEngine:
         self, orderbook_metrics: dict[str, float]
     ) -> tuple[float, str]:
         imbalance = float(orderbook_metrics.get("imbalance", 0.5))
+        pressure_ratio = float(orderbook_metrics.get("pressure_ratio", 1.0))
+        spread = float(orderbook_metrics.get("spread", 0.0))
 
         if imbalance >= 0.65:
             orderbook_score = 1.0
@@ -169,6 +202,15 @@ class SignalEngine:
             orderbook_score = -1.0
         else:
             orderbook_score = (imbalance - 0.5) / 0.15
+
+        # Pressure ratio confirmation (top-10 depth).
+        # ratio > 1.2 = more bid depth → confirms UP; < 0.8 = confirms DOWN.
+        pressure_bias = max(-0.3, min(0.3, (pressure_ratio - 1.0) * 0.5))
+        orderbook_score = self._clamp(orderbook_score + pressure_bias)
+
+        # Wide spread = thin book = lower conviction.
+        if spread > 0.06:
+            orderbook_score *= 0.5
 
         orderbook_score = self._clamp(orderbook_score)
         note = (
@@ -178,7 +220,7 @@ class SignalEngine:
             if orderbook_score < -0.1
             else "Order book is balanced"
         )
-        return orderbook_score, f"{note} (imbalance {imbalance:.2f})"
+        return orderbook_score, f"{note} (imb {imbalance:.2f}, pr {pressure_ratio:.2f}, sprd {spread:.3f})"
 
     def _market_odds_signal(
         self,

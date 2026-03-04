@@ -31,9 +31,16 @@ class Settings:
     paper_mode: bool = True
     trade_amount: float = 1.0
     min_edge: float = 0.10
+    decision_threshold: float = 0.30
     heartbeat_interval: float = 5.0
     poll_interval: float = 10.0
     max_position_per_market: float = 5.0
+    
+    # ML parameters
+    ml_enabled: bool = True
+    ml_weight: float = 0.20
+    ml_window_size: int = 500
+    ml_warmup: int = 200
 
     # Trailing stop parameters (percentage, e.g. 10.0 = 10%)
     # None means disabled.
@@ -138,6 +145,12 @@ def load_settings() -> Settings:
     heartbeat_interval = float(os.getenv("HEARTBEAT_INTERVAL", "5.0"))
     poll_interval = float(os.getenv("POLL_INTERVAL", "10.0"))
     max_position_per_market = float(os.getenv("MAX_POSITION_PER_MARKET", "5.0"))
+    decision_threshold = float(os.getenv("DECISION_THRESHOLD", "0.30"))
+    
+    ml_enabled = _parse_bool(os.getenv("ML_ENABLED", "true"))
+    ml_weight = float(os.getenv("ML_WEIGHT", "0.20"))
+    ml_window_size = int(os.getenv("ML_WINDOW_SIZE", "500"))
+    ml_warmup = int(os.getenv("ML_WARMUP", "200"))
 
     verbose_str = os.getenv("VERBOSE", "false")
     verbose = _parse_bool(verbose_str)
@@ -194,6 +207,11 @@ def load_settings() -> Settings:
         heartbeat_interval=heartbeat_interval,
         poll_interval=poll_interval,
         max_position_per_market=max_position_per_market,
+        decision_threshold=decision_threshold,
+        ml_enabled=ml_enabled,
+        ml_weight=ml_weight,
+        ml_window_size=ml_window_size,
+        ml_warmup=ml_warmup,
         trailing_stop_loss_pct=trailing_stop_loss_pct,
         trailing_stop_win_pct=trailing_stop_win_pct,
         verbose=verbose,

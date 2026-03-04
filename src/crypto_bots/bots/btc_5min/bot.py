@@ -27,6 +27,8 @@ from crypto_bots.polymarket.markets import MarketDiscovery
 from crypto_bots.polymarket.paper import PaperTradingEngine
 from crypto_bots.polymarket.trading import HeartbeatManager, OrderManager
 from crypto_bots.bots.btc_5min.commands import CommandExecutor, CommandInput
+from crypto_bots.analysis.market_logger import MarketDataLogger, MarketRecord
+from crypto_bots.analysis.ml_model import MLSignalModel
 from crypto_bots.core.rate_limiter import ORDER_LIMITER
 from crypto_bots.core.console import format_usd
 
@@ -58,6 +60,12 @@ class BTC5MinBot(BaseBot):
         self.current_market_entry_price: float | None = None
         self.current_market_exit_price: float | None = None
         self.skip_current_market: bool = False
+
+        # ML Components
+        self.market_logger = MarketDataLogger()
+        self.ml_model = MLSignalModel(self.market_logger)
+        self._last_ml_prediction: float = 0.0
+        self._mid_market_record: MarketRecord | None = None
         self.order_failures_for_market: int = 0
         self.last_decision: StrategyDecision | None = None
         self.last_market_odds: dict[str, float] = {
@@ -135,7 +143,9 @@ class BTC5MinBot(BaseBot):
         self.indicator_engine = IndicatorEngine(console=self.console)
         self.orderbook_analyzer = OrderBookAnalyzer(console=self.console)
         self.strategy = BTC5MinStrategy(
-            console=self.console, min_edge=self.settings.min_edge
+            console=self.console,
+            min_edge=self.settings.min_edge,
+            decision_threshold=self.settings.decision_threshold,
         )
         self.dashboard = BotDashboard(console=self.console)
 
@@ -277,12 +287,42 @@ class BTC5MinBot(BaseBot):
                     )
                 seconds_remaining = self._seconds_remaining(self.current_market)
 
-                # P5: Pass time_remaining to strategy for mean reversion signal
+                # Get ML prediction if model is warm
+                ml_signal = self.ml_model.predict({
+                    "imbalance": self.last_orderbook_metrics.get("imbalance", 0.5),
+                    "pressure_ratio": self.last_orderbook_metrics.get("pressure_ratio", 1.0),
+                    "spread": self.last_orderbook_metrics.get("spread", 0.0),
+                    "rsi_14": indicators.get("rsi_14", 50.0),
+                    "roc_5": indicators.get("roc_5", 0.0),
+                    "odds_edge_up": self.last_market_odds.get("up_probability", 0.5) - 0.5,
+                    "odds_edge_down": 0.5 - self.last_market_odds.get("down_probability", 0.5)
+                })
+                self._last_ml_prediction = ml_signal
+
+                # Capture mid-market features for future training (around 150s remaining)
+                if 140 <= seconds_remaining <= 160 and self._mid_market_record is None:
+                    self._mid_market_record = MarketRecord(
+                        market_slug=self.current_market.slug,
+                        timestamp=datetime.now(),
+                        imbalance=self.last_orderbook_metrics.get("imbalance", 0.5),
+                        pressure_ratio=self.last_orderbook_metrics.get("pressure_ratio", 1.0),
+                        spread=self.last_orderbook_metrics.get("spread", 0.0),
+                        rsi_14=indicators.get("rsi_14", 50.0),
+                        roc_5=indicators.get("roc_5", 0.0),
+                        odds_edge_up=self.last_market_odds.get("up_probability", 0.5) - 0.5,
+                        odds_edge_down=0.5 - self.last_market_odds.get("down_probability", 0.5),
+                        btc_price=indicators.get("close", 0.0),
+                        beat_price=self.current_market_entry_price or 0.0
+                    )
+                    self.market_logger.log_market_features(self._mid_market_record)
+
+                # Evaluate strategy with blended ML signal
                 raw_decision = self.strategy.evaluate(
                     indicators=indicators,
                     orderbook_metrics=self.last_orderbook_metrics,
                     market_odds=self.last_market_odds,
                     time_remaining_seconds=seconds_remaining,
+                    ml_signal=ml_signal
                 )
 
                 # P2: Signal confirmation debounce
@@ -551,6 +591,10 @@ class BTC5MinBot(BaseBot):
             "ema_21": 0.0,
             "roc_5": 0.0,
             "close": 0.0,
+            "bb_upper": 0.0,
+            "bb_lower": 0.0,
+            "bb_mid": 0.0,
+            "vwap": 0.0,
         }
 
         # Current BTC price from RTDS (Polymarket's own source).
@@ -580,6 +624,20 @@ class BTC5MinBot(BaseBot):
             # Rate of change over last 60 seconds.
             indicators["roc_5"] = self.crypto_feed.get_price_change_pct(60.0)
 
+            # Window-local Bollinger Band approximation from RTDS price buffer.
+            # Use 120s average as midline, compute std-dev from recent prices.
+            if long_avg > 0:
+                std_dev = self.crypto_feed.get_price_std_dev(120.0)
+                if std_dev > 0:
+                    indicators["bb_mid"] = long_avg
+                    indicators["bb_upper"] = long_avg + 2.0 * std_dev
+                    indicators["bb_lower"] = long_avg - 2.0 * std_dev
+
+            # VWAP: use full-window average as a proxy (no volume data from RTDS).
+            full_avg = self.crypto_feed.get_price_average(300.0)
+            if full_avg > 0:
+                indicators["vwap"] = full_avg
+
         return indicators
 
     def _build_momentum_note(self, indicators: dict[str, float]) -> str:
@@ -608,6 +666,21 @@ class BTC5MinBot(BaseBot):
         )
 
     def _extract_market_odds(self, snapshot: OrderBookSnapshot) -> dict[str, float]:
+        # Prefer WS real-time prices (sub-second updates) over REST orderbook
+        if self.polymarket_feed is not None:
+            ws_age = self.polymarket_feed.price_data_age()
+            if ws_age < 5.0:
+                ws_up = self.polymarket_feed.get_up_price()
+                ws_dn = self.polymarket_feed.get_down_price()
+                if ws_up > 0 and ws_dn > 0:
+                    return {
+                        "up_probability": ws_up,
+                        "down_probability": ws_dn,
+                        "yes_price": ws_up,
+                        "no_price": ws_dn,
+                    }
+
+        # Fallback: derive from REST orderbook snapshot
         if snapshot.asks:
             up_probability = float(snapshot.asks[0].price)
         elif snapshot.bids:
@@ -1271,7 +1344,18 @@ class BTC5MinBot(BaseBot):
 
         Returns the original decision if confirmed, or a HOLD decision if
         still in the confirming phase.
+
+        P1.5: Adaptive confirmation — skip debounce for very strong signals.
         """
+        # High-conviction bypass: skip debounce if edge is > 2x threshold.
+        # This reduces entry delay for very strong signals.
+        if decision.action != "HOLD":
+            if abs(decision.edge) >= 2 * self.settings.decision_threshold:
+                self._signal_state = (
+                    "LONG_UP" if decision.action == "BUY_UP" else "LONG_DOWN"
+                )
+                return decision
+
         action = decision.action
         state = self._signal_state
         came_from = self._signal_confirming_from
@@ -1417,6 +1501,11 @@ class BTC5MinBot(BaseBot):
             "up_probability": 0.5,
             "down_probability": 0.5,
         }
+        self._last_ml_prediction = 0.0
+        self._mid_market_record = None
+
+        # Trigger ML model retrain between markets
+        self.ml_model.retrain()
         self.last_orderbook_metrics = {
             "imbalance": 0.5,
             "spread": 0.0,
@@ -1498,10 +1587,12 @@ class BTC5MinBot(BaseBot):
                     self.console.loss(
                         f"Market resolved {outcome.upper()} — estimated PnL: ${total_pnl:.2f}"
                     )
-            else:
-                self.console.info(
-                    f"Market resolved {outcome.upper()} — no open positions"
-                )
+
+        # Log outcome for ML retraining
+        if self._mid_market_record:
+            outcome = self._determine_outcome()
+            outcome_label = 1 if outcome == "Up" else 0
+            self.market_logger.update_outcome(market.slug, outcome, outcome_label)
     def _determine_outcome(self) -> str:
         if (
             self.current_market_entry_price is None
@@ -1576,21 +1667,17 @@ class BTC5MinBot(BaseBot):
         up_price = self.last_market_odds.get("up_probability", 0.0)
         down_price = self.last_market_odds.get("down_probability", 0.0)
 
-        # --- Debug: log UP/DN price sources to diagnose stale status line ---
-        if self.polymarket_feed is not None:
-            _ws_age = self.polymarket_feed.price_data_age()
-            _ws_up = self.polymarket_feed.get_up_price()
-            _ws_dn = self.polymarket_feed.get_down_price()
-            _sub_yes, _sub_no = self.polymarket_feed.get_subscribed_tokens()
-            _mkt_yes = self.current_market.token_id_yes[:12] if self.current_market else 'none'
-            _mkt_no = self.current_market.token_id_no[:12] if self.current_market else 'none'
-            self.console.info(
-                f"UP/DN debug — WS: up={_ws_up:.4f} dn={_ws_dn:.4f} age={_ws_age:.1f}s | "
-                f"REST: up={up_price:.4f} dn={down_price:.4f} | "
-                f"sub=({_sub_yes[:12]}…/{_sub_no[:12]}…) "
-                f"mkt=({_mkt_yes}…/{_mkt_no}…) "
-                f"match={'YES' if _sub_yes[:12] == _mkt_yes else 'NO'}"
-            )
+        # ML status
+        ml_status = {
+            "is_warm": self.ml_model.is_warm,
+            "trained_count": self.ml_model.trained_count,
+            "warmup_threshold": self.ml_model.WARM_UP_THRESHOLD,
+            "last_prediction": self._last_ml_prediction,
+            "total_markets": self.market_logger.count_resolved(),
+            "is_anomaly": self.ml_model.is_anomaly,
+        }
+
+
 
         positions = []
         if self.current_market is not None:
@@ -1745,6 +1832,8 @@ class BTC5MinBot(BaseBot):
             "balance": balance,
             "analysis_log": analysis_log,
             "log_entries": self.console.get_recent_logs(30),
+            "ml_status": ml_status,
+            "strategy": self.strategy,
             # Feed objects for 4fps real-time reads in DynamicStatusLine
             "polymarket_feed": self.polymarket_feed,
             "crypto_feed": self.crypto_feed,

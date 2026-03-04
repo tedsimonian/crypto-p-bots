@@ -141,6 +141,23 @@ class CryptoPriceFeed:
                 return 0.0
             return sum(prices) / len(prices)
 
+    def get_price_std_dev(self, lookback_seconds: float = 120.0) -> float:
+        """Return the standard deviation of BTC prices over the lookback window.
+
+        Returns 0.0 if fewer than 2 data points in the window.
+        """
+        with self._lock:
+            if not self._price_history:
+                return 0.0
+            now = time.monotonic()
+            cutoff = now - lookback_seconds
+            prices = [p for ts, p in self._price_history if ts >= cutoff]
+            if len(prices) < 2:
+                return 0.0
+            mean = sum(prices) / len(prices)
+            variance = sum((p - mean) ** 2 for p in prices) / len(prices)
+            return variance ** 0.5
+
     @property
     def is_connected(self) -> bool:
         return (
