@@ -1,7 +1,7 @@
 """Configuration management for crypto trading bots."""
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -55,12 +55,12 @@ class Settings:
 
     # Per-position stop loss: sell any single position that has lost more
     # than this percentage from entry price.  None means disabled.
-    per_position_stop_loss_pct: Optional[float] = None
+    per_position_stop_loss_pct: Optional[float] = 20.0
 
     # HOLD-signal exit thresholds.  When the signal is HOLD, positions
     # losing more than hold_exit_loss_pct (%) OR with fewer than
     # hold_exit_time_threshold seconds remaining (with any loss) are sold.
-    hold_exit_loss_pct: float = 5.0
+    hold_exit_loss_pct: float = 12.0
     hold_exit_time_threshold: int = 120
 
     # Take-profit settings.
@@ -76,11 +76,16 @@ class Settings:
     #           points from the peak.
     #  In the last 150 seconds, profit thresholds are halved to lock in
     #  smaller gains before the window closes.  None means disabled.
-    take_profit_pct: Optional[float] = None
+    take_profit_pct: Optional[float] = 15.0
     take_profit_pct_final: Optional[float] = None
     take_profit_partial_pct: float = 50.0
     take_profit_price_ceiling: float = 0.85
     trailing_take_profit_pct: Optional[float] = None
+
+    # Post-take-profit cooldown: seconds to wait before re-entering the
+    # same direction after a take-profit exit.  Prevents the pattern of
+    # taking profit then immediately re-buying at a worse price.
+    tp_cooldown_seconds: float = 0.0
 
     # Minimum balance floor.  If the account balance falls to or below
     # this value the bot shuts down to preserve remaining capital.
@@ -103,114 +108,45 @@ class Settings:
     verbose: bool = False
 
 
-def _parse_bool(value: str) -> bool:
-    """Parse string to boolean."""
-    if value.lower() in ("true", "1", "yes"):
-        return True
-    elif value.lower() in ("false", "0", "no"):
-        return False
-    else:
-        raise ValueError(f"Cannot parse '{value}' as boolean")
+@dataclass
+class EnvSettings:
+    """Infrastructure settings loaded from environment (credentials, API hosts).
+
+    Trading parameters are handled by Typer's envvar support in cli.py.
+    This dataclass only carries values that have no CLI flags.
+    """
+
+    private_key: str = ""
+    funder_address: str = ""
+    signature_type: int = 2
+    chain_id: int = 137
+    clob_host: str = "https://clob.polymarket.com"
+    gamma_host: str = "https://gamma-api.polymarket.com"
+    heartbeat_interval: float = 5.0
 
 
-def load_settings() -> Settings:
-    """Load settings from environment variables and .env file.
+def load_env_settings() -> EnvSettings:
+    """Load infrastructure settings from environment variables.
+
+    Trading parameters (amounts, stops, take-profit, etc.) are handled
+    directly by Typer's ``envvar=`` support in ``cli.py``.  This function
+    only loads credentials, API hosts, and infrastructure settings that
+    have no corresponding CLI flags.
 
     Returns:
-        Settings instance with values from environment or defaults.
+        EnvSettings with values from environment or defaults.
     """
+    # Idempotent — safe to call even if cli.py already called load_dotenv().
     load_dotenv()
 
-    # Read environment variables
-    private_key = os.getenv("PRIVATE_KEY", "")
-    funder_address = os.getenv("FUNDER_ADDRESS", "")
-    signature_type = int(os.getenv("SIGNATURE_TYPE", "2"))
-    chain_id = int(os.getenv("CHAIN_ID", "137"))
-
-    clob_host = os.getenv("CLOB_HOST", "https://clob.polymarket.com")
-    gamma_host = os.getenv("GAMMA_HOST", "https://gamma-api.polymarket.com")
-
-    paper_mode_str = os.getenv("PAPER_MODE", "true")
-    paper_mode = _parse_bool(paper_mode_str)
-
-    trade_amount = float(os.getenv("TRADE_AMOUNT", "1.0"))
-    min_edge = float(os.getenv("MIN_EDGE", "0.10"))
-    heartbeat_interval = float(os.getenv("HEARTBEAT_INTERVAL", "5.0"))
-    poll_interval = float(os.getenv("POLL_INTERVAL", "10.0"))
-    max_position_per_market = float(os.getenv("MAX_POSITION_PER_MARKET", "5.0"))
-
-    verbose_str = os.getenv("VERBOSE", "false")
-    verbose = _parse_bool(verbose_str)
-
-    # Trailing stops from environment (rarely used; CLI flags are primary)
-    tsl_raw = os.getenv("TRAILING_STOP_LOSS_PCT")
-    trailing_stop_loss_pct = float(tsl_raw) if tsl_raw else None
-    tsw_raw = os.getenv("TRAILING_STOP_WIN_PCT")
-    trailing_stop_win_pct = float(tsw_raw) if tsw_raw else None
-
-    # Hard loss limits from environment (rarely used; CLI flags are primary)
-    hl_pct_raw = os.getenv("HARD_LOSS_LIMIT_PCT")
-    hard_loss_limit_pct = float(hl_pct_raw) if hl_pct_raw else None
-    hl_usd_raw = os.getenv("HARD_LOSS_LIMIT_USD")
-    hard_loss_limit_usd = float(hl_usd_raw) if hl_usd_raw else None
-
-    # Dynamic risk sizing from environment
-    risk_pct_raw = os.getenv("RISK_PCT")
-    risk_pct = float(risk_pct_raw) if risk_pct_raw else None
-    min_balance_raw = os.getenv("MIN_BALANCE")
-    min_balance_pct_raw = os.getenv("MIN_BALANCE_PCT")
-    min_balance_pct = float(min_balance_pct_raw) if min_balance_pct_raw else None
-    min_balance = float(min_balance_raw) if min_balance_raw else None
-
-    max_order_failures_raw = os.getenv("MAX_ORDER_FAILURES")
-    max_order_failures = int(max_order_failures_raw) if max_order_failures_raw else 5
-
-    # Per-position stop loss from environment
-    pp_sl_raw = os.getenv("PER_POSITION_STOP_LOSS_PCT")
-    per_position_stop_loss_pct = float(pp_sl_raw) if pp_sl_raw else None
-    hold_exit_loss_pct = float(os.getenv("HOLD_EXIT_LOSS_PCT", "5.0"))
-    hold_exit_time_threshold = int(os.getenv("HOLD_EXIT_TIME_THRESHOLD", "120"))
-
-    # Take-profit from environment
-    tp_pct_raw = os.getenv("TAKE_PROFIT_PCT")
-    take_profit_pct = float(tp_pct_raw) if tp_pct_raw else None
-    tp_final_raw = os.getenv("TAKE_PROFIT_PCT_FINAL")
-    take_profit_pct_final = float(tp_final_raw) if tp_final_raw else None
-    take_profit_partial_pct = float(os.getenv("TAKE_PROFIT_PARTIAL_PCT", "50.0"))
-    take_profit_price_ceiling = float(os.getenv("TAKE_PROFIT_PRICE_CEILING", "0.85"))
-    trailing_tp_raw = os.getenv("TRAILING_TAKE_PROFIT_PCT")
-    trailing_take_profit_pct = float(trailing_tp_raw) if trailing_tp_raw else None
-
-    return Settings(
-        private_key=private_key,
-        funder_address=funder_address,
-        signature_type=signature_type,
-        chain_id=chain_id,
-        clob_host=clob_host,
-        gamma_host=gamma_host,
-        paper_mode=paper_mode,
-        trade_amount=trade_amount,
-        min_edge=min_edge,
-        heartbeat_interval=heartbeat_interval,
-        poll_interval=poll_interval,
-        max_position_per_market=max_position_per_market,
-        trailing_stop_loss_pct=trailing_stop_loss_pct,
-        trailing_stop_win_pct=trailing_stop_win_pct,
-        verbose=verbose,
-        hard_loss_limit_pct=hard_loss_limit_pct,
-        hard_loss_limit_usd=hard_loss_limit_usd,
-        risk_pct=risk_pct,
-        min_balance=min_balance,
-        min_balance_pct=min_balance_pct,
-        max_order_failures=max_order_failures,
-        per_position_stop_loss_pct=per_position_stop_loss_pct,
-        hold_exit_loss_pct=hold_exit_loss_pct,
-        hold_exit_time_threshold=hold_exit_time_threshold,
-        take_profit_pct=take_profit_pct,
-        take_profit_pct_final=take_profit_pct_final,
-        take_profit_partial_pct=take_profit_partial_pct,
-        take_profit_price_ceiling=take_profit_price_ceiling,
-        trailing_take_profit_pct=trailing_take_profit_pct,
+    return EnvSettings(
+        private_key=os.getenv("PRIVATE_KEY", ""),
+        funder_address=os.getenv("FUNDER_ADDRESS", ""),
+        signature_type=int(os.getenv("SIGNATURE_TYPE", "2")),
+        chain_id=int(os.getenv("CHAIN_ID", "137")),
+        clob_host=os.getenv("CLOB_HOST", "https://clob.polymarket.com"),
+        gamma_host=os.getenv("GAMMA_HOST", "https://gamma-api.polymarket.com"),
+        heartbeat_interval=float(os.getenv("HEARTBEAT_INTERVAL", "5.0")),
     )
 
 

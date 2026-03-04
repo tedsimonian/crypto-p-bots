@@ -18,7 +18,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, Optional
 
 import websocket  # websocket-client
 
@@ -56,6 +56,10 @@ class CryptoPriceFeed:
         self._stop_event = threading.Event()
         self._reconnect_count: int = 0
         self._rate_limited: bool = False
+
+        # Optional callback fired on every price update (outside the lock).
+        # Signature: callback(price: float) -> None
+        self.on_price_update: Optional[Callable[[float], None]] = None
 
         # Latest price
         self._current_price: float = 0.0
@@ -234,6 +238,14 @@ class CryptoPriceFeed:
                         self._current_price = value
                         self._last_update = now
                         self._price_history.append((now, value))
+                    # Fire callback outside the lock to avoid deadlocks.
+                    # Following the BinanceFeed.on_candle_close pattern.
+                    cb = self.on_price_update
+                    if cb is not None:
+                        try:
+                            cb(value)
+                        except Exception:
+                            logger.exception("Error in on_price_update callback")
 
     def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):

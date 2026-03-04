@@ -82,6 +82,7 @@ uv run crypto-bot start btc-5min --amount 5 --max-position 25
 | `--take-profit-final` | | Level 2 threshold: sell remaining position at X% profit. Must be > --take-profit |
 | `--take-profit-partial` | | % of position to sell at level 1 when level 2 is set (default: 50) |
 | `--trailing-take-profit` | | At the final TP level, trail peak profit and sell on X% pullback |
+| `--tp-cooldown` | | Seconds to wait before re-entering the same direction after a take-profit exit (default: 0) |
 
 ## Interactive Commands
 
@@ -94,7 +95,7 @@ Type these commands while the dashboard is active:
 - `shutdown`: Close all positions and stop the bot.
 - `status`: Show current settings summary.
 
-Settable flags include: `amount`, `risk`, `risk-pct`, `min-edge`, `edge`, `max-position`, `max-pos`, `stop-loss`, `stop-win`, `poll`, `min-balance`, `min-balance-pct`, `max-failures`, `reinvest`, `take-profit` (or `tp`), `take-profit-ceiling` (or `tp-ceiling`), `take-profit-final` (or `tp-final`), `take-profit-partial` (or `tp-partial`), and `trailing-take-profit` (or `trailing-tp`).
+Settable flags include: `amount`, `risk`, `risk-pct`, `min-edge`, `edge`, `max-position`, `max-pos`, `stop-loss`, `stop-win`, `poll`, `min-balance`, `min-balance-pct`, `max-failures`, `reinvest`, `take-profit` (or `tp`), `take-profit-ceiling` (or `tp-ceiling`), `take-profit-final` (or `tp-final`), `take-profit-partial` (or `tp-partial`), `trailing-take-profit` (or `trailing-tp`), and `tp-cooldown`.
 
 ## Dashboard Layout
 
@@ -160,7 +161,8 @@ The take-profit system supports two levels with optional trailing:
 - **Level 2**: When profit exceeds `--take-profit-final`, the bot sells the remaining position.
 - **Trailing mode**: When `--trailing-take-profit` is set, the final level (level 1 if single-level, level 2 if multi-level) does not sell immediately. Instead, the bot tracks peak profit and sells when profit drops the specified percentage points from peak. For example, `--take-profit 10 --trailing-take-profit 3` triggers at 10% profit, and if profit peaks at 15%, the bot sells at 12%.
 - **Time adjustment**: In the last 150 seconds of a market window, all profit thresholds are halved to lock in smaller gains before the window closes.
-- **Safety overrides**: A price ceiling hit (token price >= `--take-profit-ceiling`) or a signal reversal while profitable always forces an immediate full sell, bypassing levels and trailing.
+- **Re-entry cooldown**: When `--tp-cooldown` is set, the bot waits the specified number of seconds before re-entering the same direction after a take-profit exit. This prevents the pattern of taking profit then immediately re-buying at a worse price. For example, `--tp-cooldown 30` adds a 30-second pause before re-entering UP after selling UP for profit. Adjustable live via `set tp-cooldown 30`.
+
 ## Environment Variables Table
 
 | Variable | Default | Description |
@@ -194,3 +196,4 @@ The take-profit system supports two levels with optional trailing:
 | `TAKE_PROFIT_PARTIAL_PCT` | `50.0` | % of position to sell at level 1 when level 2 is set. |
 | `TAKE_PROFIT_PRICE_CEILING` | `0.85` | Token price ceiling to force full exit. |
 | `TRAILING_TAKE_PROFIT_PCT` | | Trail peak profit at final level; sell on X% pullback. |
+| `TP_COOLDOWN_SECONDS` | `0` | Seconds to wait before re-entering same direction after take-profit. |

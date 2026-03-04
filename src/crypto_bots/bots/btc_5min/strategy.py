@@ -10,20 +10,20 @@ class BTC5MinStrategy:
         self,
         console: BotConsole,
         min_edge: float = 0.10,
-        momentum_weight: float = 0.35,
-        orderbook_weight: float = 0.30,
-        odds_weight: float = 0.20,
-        reversion_weight: float = 0.15,
+        value_weight: float = 0.40,
+        orderbook_weight: float = 0.25,
+        momentum_weight: float = 0.20,
+        odds_weight: float = 0.15,
         decision_threshold: float = 0.20,
     ) -> None:
         self.signal_engine: SignalEngine = SignalEngine(
             console=console, min_edge=min_edge
         )
-        self.signal_engine.MOMENTUM_WEIGHT = momentum_weight
+        self.signal_engine.VALUE_WEIGHT = value_weight
         self.signal_engine.ORDERBOOK_WEIGHT = orderbook_weight
+        self.signal_engine.MOMENTUM_WEIGHT = momentum_weight
         self.signal_engine.ODDS_WEIGHT = odds_weight
         self.signal_engine.DECISION_THRESHOLD = decision_threshold
-        self.signal_engine.REVERSION_WEIGHT = reversion_weight
 
     def evaluate(
         self,
@@ -33,6 +33,8 @@ class BTC5MinStrategy:
         time_remaining_seconds: int = 300,
     ) -> StrategyDecision:
         return self.signal_engine.evaluate(
-            indicators, orderbook_metrics, market_odds,
+            indicators,
+            orderbook_metrics,
+            market_odds,
             time_remaining_seconds=time_remaining_seconds,
         )

@@ -137,3 +137,46 @@ def snapshot_from_clob(raw_book: Any) -> OrderBookSnapshot:
         imbalance=imbalance,
         timestamp=datetime.now(),
     )
+
+
+def snapshot_from_ws_book(raw: dict[str, Any]) -> OrderBookSnapshot:
+    """Convert PolymarketFeed.get_orderbook() dict to OrderBookSnapshot.
+
+    The dict has the shape::
+
+        {"bids": [{"price": "0.45", "size": "120"}, ...],
+         "asks": [{"price": "0.55", "size": "95"}, ...],
+         "timestamp": "2025-..."}
+
+    Args:
+        raw: Return value of ``PolymarketFeed.get_orderbook()``.
+
+    Returns:
+        OrderBookSnapshot with full depth from the live WS book.
+    """
+    bids = [
+        PriceLevel(price=float(b["price"]), size=float(b["size"]))
+        for b in raw.get("bids", [])
+    ]
+    asks = [
+        PriceLevel(price=float(a["price"]), size=float(a["size"]))
+        for a in raw.get("asks", [])
+    ]
+
+    spread = (asks[0].price - bids[0].price) if bids and asks else 0.0
+    midpoint = ((bids[0].price + asks[0].price) / 2) if bids and asks else 0.0
+
+    # Imbalance from top 5 levels (matches snapshot_from_clob convention)
+    bid_vol = sum(level.size for level in bids[:5])
+    ask_vol = sum(level.size for level in asks[:5])
+    total = bid_vol + ask_vol
+    imbalance = bid_vol / total if total > 0 else 0.5
+
+    return OrderBookSnapshot(
+        bids=bids,
+        asks=asks,
+        spread=spread,
+        midpoint=midpoint,
+        imbalance=imbalance,
+        timestamp=datetime.now(),
+    )

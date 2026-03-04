@@ -1,11 +1,21 @@
 """CLI application for crypto trading bots using Typer."""
 
-from typing import Optional
+from typing import Any, Optional
 
 import typer
+from dotenv import load_dotenv
 from rich.panel import Panel
-from crypto_bots.core.config import Settings, load_settings, validate_settings
+
 from crypto_bots.core.console import BotConsole, format_usd, setup_logging
+
+# Load .env BEFORE Typer parses arguments so envvar= options work with .env files.
+# This MUST happen at module level — Typer reads envvar values at parse time,
+# which is before the command function body executes.
+load_dotenv()
+
+# Deferred import: Settings and helpers depend on config module but not on dotenv
+# loading order.  Import here (after load_dotenv) so the module is available.
+from crypto_bots.core.config import Settings, load_env_settings, validate_settings  # noqa: E402
 
 app = typer.Typer(
     name="crypto-bot", help="Prediction market trading bots", rich_markup_mode="rich"
@@ -14,7 +24,9 @@ app = typer.Typer(
 
 @app.command()
 def start(
-    bot: str = typer.Argument(..., help="Bot type to run. Currently supported: 'btc-5min'"),
+    bot: str = typer.Argument(
+        ..., help="Bot type to run. Currently supported: 'btc-5min'"
+    ),
     # ── General ──────────────────────────────────────────────────────
     paper: bool = typer.Option(
         False,
@@ -28,7 +40,15 @@ def start(
         False,
         "--verbose",
         "-v",
+        envvar="VERBOSE",
         help="Show detailed debug output in the log panel.",
+        rich_help_panel="General",
+    ),
+    poll_interval: float = typer.Option(
+        10.0,
+        "--poll-interval",
+        envvar="POLL_INTERVAL",
+        help=("Seconds between market and price checks. [value: seconds, e.g. 10.0]"),
         rich_help_panel="General",
     ),
     # ── Trade Sizing ─────────────────────────────────────────────────
@@ -58,6 +78,7 @@ def start(
         None,
         "--risk-pct",
         "-x",
+        envvar="RISK_PCT",
         help=(
             "X% risk rule — risk this % of current account balance per trade. "
             "Overrides --amount. Trade size scales up with wins and down with "
@@ -69,12 +90,14 @@ def start(
         70.0,
         "--reinvest-pct",
         "-r",
+        envvar="PROFIT_REINVEST_PCT",
         help=(
             "Percentage of net profits the bot can reinvest above the max "
             "position cap. [value: 0-100, e.g. 70 = reinvest 70% of winnings]"
         ),
         rich_help_panel="Trade Sizing",
     ),
+    # ── Risk Management ──────────────────────────────────────────────
     min_edge: float = typer.Option(
         0.10,
         "--min-edge",
@@ -84,13 +107,13 @@ def start(
             "Minimum edge required before the bot will trade. Higher = more "
             "selective. [value: 0-1 decimal, e.g. 0.10 = 10% edge required]"
         ),
-        rich_help_panel="Trade Sizing",
+        rich_help_panel="Risk Management",
     ),
-    # ── Risk Management ──────────────────────────────────────────────
     trailing_stop_loss: Optional[float] = typer.Option(
         None,
         "--trailing-stop-loss",
         "-l",
+        envvar="TRAILING_STOP_LOSS_PCT",
         help=(
             "Trailing stop loss — sell all positions if their value drops "
             "this % from peak. [value: 0-100, e.g. 10 = sell on 10% drop]"
@@ -101,9 +124,22 @@ def start(
         None,
         "--trailing-stop-win",
         "-w",
+        envvar="TRAILING_STOP_WIN_PCT",
         help=(
             "Trailing stop win — once profitable, sell if profit pulls back "
             "this % of cost basis from peak. [value: 0-100, e.g. 5]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    per_position_stop: Optional[float] = typer.Option(
+        None,
+        "--per-position-stop",
+        "-s",
+        envvar="PER_POSITION_STOP_LOSS_PCT",
+        help=(
+            "Per-position stop loss — sell any single position that has lost "
+            "more than this % from entry price. "
+            "[value: 0-100, e.g. 20 = sell on 20% loss. default: 20 if unset]"
         ),
         rich_help_panel="Risk Management",
     ),
@@ -111,6 +147,7 @@ def start(
         None,
         "--hard-loss-pct",
         "-L",
+        envvar="HARD_LOSS_LIMIT_PCT",
         help=(
             "Hard loss limit as % of starting capital. Bot shuts down when "
             "cumulative losses reach this threshold. "
@@ -122,6 +159,7 @@ def start(
         None,
         "--hard-loss-usd",
         "-U",
+        envvar="HARD_LOSS_LIMIT_USD",
         help=(
             "Hard loss limit as flat USD amount. Bot shuts down when "
             "cumulative losses reach this dollar value. "
@@ -133,6 +171,7 @@ def start(
         None,
         "--min-balance",
         "-b",
+        envvar="MIN_BALANCE",
         help=(
             "Minimum account balance floor (flat USD). Bot shuts down if "
             "balance falls to or below this amount. [value: dollars, e.g. 100]"
@@ -143,6 +182,7 @@ def start(
         None,
         "--min-balance-pct",
         "-B",
+        envvar="MIN_BALANCE_PCT",
         help=(
             "Minimum balance floor as % of peak balance (high-water mark). "
             "Floor rises as account grows. E.g. start $20, peak $100, 50% "
@@ -161,6 +201,26 @@ def start(
         ),
         rich_help_panel="Risk Management",
     ),
+    hold_exit_loss: float = typer.Option(
+        12.0,
+        "--hold-exit-loss",
+        envvar="HOLD_EXIT_LOSS_PCT",
+        help=(
+            "When signal is HOLD, sell positions losing more than this %. "
+            "[value: 0-100, e.g. 12 = sell on 12% loss during HOLD]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
+    hold_exit_time: int = typer.Option(
+        120,
+        "--hold-exit-time",
+        envvar="HOLD_EXIT_TIME_THRESHOLD",
+        help=(
+            "When signal is HOLD, sell losing positions with fewer than this "
+            "many seconds remaining. [value: seconds, e.g. 120]"
+        ),
+        rich_help_panel="Risk Management",
+    ),
     # ── Take Profit ─────────────────────────────────────────────────
     take_profit: Optional[float] = typer.Option(
         None,
@@ -170,7 +230,8 @@ def start(
         help=(
             "Take profit at this % gain. Sells position when profit exceeds "
             "this threshold. With --take-profit-final set, this is level 1 "
-            "(partial sell). [value: 0-100, e.g. 10 = take profit at 10%]"
+            "(partial sell). [value: 0-100, e.g. 10 = take profit at 10%. "
+            "default: 15 if unset]"
         ),
         rich_help_panel="Take Profit",
     ),
@@ -180,7 +241,7 @@ def start(
         envvar="TAKE_PROFIT_PRICE_CEILING",
         help=(
             "Force sell when token price reaches this level (asymmetric risk). "
-            "[value: 0-1, e.g. 0.85 = sell when price >= $0.85]"
+            "[value: 0-1, e.g. 0.70 = sell when price >= $0.70]"
         ),
         rich_help_panel="Take Profit",
     ),
@@ -216,6 +277,17 @@ def start(
         ),
         rich_help_panel="Take Profit",
     ),
+    tp_cooldown: float = typer.Option(
+        0.0,
+        "--tp-cooldown",
+        envvar="TP_COOLDOWN_SECONDS",
+        help=(
+            "Seconds to wait before re-entering the same direction after a "
+            "take-profit exit. Prevents taking profit then immediately re-buying "
+            "at a worse price. [value: 0-300, e.g. 30]"
+        ),
+        rich_help_panel="Take Profit",
+    ),
 ) -> None:
     """Start a trading bot with specified configuration."""
 
@@ -225,36 +297,58 @@ def start(
         )
         raise typer.Exit(code=1)
 
-    # Load base settings from environment
-    env_settings = load_settings()
-    settings = Settings(
-        private_key=env_settings.private_key,
-        funder_address=env_settings.funder_address,
-        signature_type=env_settings.signature_type,
-        chain_id=env_settings.chain_id,
-        clob_host=env_settings.clob_host,
-        gamma_host=env_settings.gamma_host,
-        paper_mode=paper,
-        trade_amount=amount,
-        min_edge=min_edge,
-        heartbeat_interval=env_settings.heartbeat_interval,
-        poll_interval=env_settings.poll_interval,
-        max_position_per_market=max_position,
-        trailing_stop_loss_pct=trailing_stop_loss,
-        trailing_stop_win_pct=trailing_stop_win,
-        profit_reinvest_pct=reinvest_pct,
-        hard_loss_limit_pct=hard_loss_pct,
-        hard_loss_limit_usd=hard_loss_usd,
-        risk_pct=risk_pct,
-        min_balance=min_balance,
-        min_balance_pct=min_balance_pct,
-        max_order_failures=max_order_failures,
-        take_profit_pct=take_profit,
-        take_profit_pct_final=take_profit_final,
-        take_profit_partial_pct=take_profit_partial,
-        take_profit_price_ceiling=take_profit_ceiling,
-        trailing_take_profit_pct=trailing_take_profit,
-    )
+    # Load infrastructure settings from environment (credentials, API hosts).
+    # Trading parameters are handled by Typer's envvar support above.
+    env_settings = load_env_settings()
+
+    # Build settings: always-set fields passed directly, Optional fields
+    # only included when explicitly provided (preserves Settings defaults).
+    kwargs: dict[str, Any] = {
+        # Infrastructure (from env only — no CLI flags)
+        "private_key": env_settings.private_key,
+        "funder_address": env_settings.funder_address,
+        "signature_type": env_settings.signature_type,
+        "chain_id": env_settings.chain_id,
+        "clob_host": env_settings.clob_host,
+        "gamma_host": env_settings.gamma_host,
+        "heartbeat_interval": env_settings.heartbeat_interval,
+        # CLI flags with non-Optional defaults (always set)
+        "paper_mode": paper,
+        "verbose": verbose,
+        "trade_amount": amount,
+        "max_position_per_market": max_position,
+        "min_edge": min_edge,
+        "profit_reinvest_pct": reinvest_pct,
+        "poll_interval": poll_interval,
+        "take_profit_partial_pct": take_profit_partial,
+        "take_profit_price_ceiling": take_profit_ceiling,
+        "tp_cooldown_seconds": tp_cooldown,
+        "max_order_failures": max_order_failures,
+        "hold_exit_loss_pct": hold_exit_loss,
+        "hold_exit_time_threshold": hold_exit_time,
+    }
+    # Optional fields — only override Settings defaults when explicitly provided
+    # via CLI flag or environment variable.  When None (not specified anywhere),
+    # the Settings dataclass default is used (e.g. take_profit_pct defaults to
+    # 15.0, per_position_stop_loss_pct defaults to 20.0).
+    _optional_overrides: list[tuple[Any, str]] = [
+        (risk_pct, "risk_pct"),
+        (trailing_stop_loss, "trailing_stop_loss_pct"),
+        (trailing_stop_win, "trailing_stop_win_pct"),
+        (per_position_stop, "per_position_stop_loss_pct"),
+        (hard_loss_pct, "hard_loss_limit_pct"),
+        (hard_loss_usd, "hard_loss_limit_usd"),
+        (min_balance, "min_balance"),
+        (min_balance_pct, "min_balance_pct"),
+        (take_profit, "take_profit_pct"),
+        (take_profit_final, "take_profit_pct_final"),
+        (trailing_take_profit, "trailing_take_profit_pct"),
+    ]
+    for cli_val, attr in _optional_overrides:
+        if cli_val is not None:
+            kwargs[attr] = cli_val
+
+    settings = Settings(**kwargs)
     console = BotConsole(verbose=settings.verbose)
     setup_logging(settings.verbose, console=console.console)
 
@@ -267,8 +361,21 @@ def start(
 
     # Print banner
     mode = "PAPER" if settings.paper_mode else "LIVE"
-    tsl_text = f"{settings.trailing_stop_loss_pct:.1f}%" if settings.trailing_stop_loss_pct else "OFF"
-    tsw_text = f"{settings.trailing_stop_win_pct:.1f}%" if settings.trailing_stop_win_pct else "OFF"
+    tsl_text = (
+        f"{settings.trailing_stop_loss_pct:.1f}%"
+        if settings.trailing_stop_loss_pct
+        else "OFF"
+    )
+    tsw_text = (
+        f"{settings.trailing_stop_win_pct:.1f}%"
+        if settings.trailing_stop_win_pct
+        else "OFF"
+    )
+    pps_text = (
+        f"{settings.per_position_stop_loss_pct:.1f}%"
+        if settings.per_position_stop_loss_pct
+        else "OFF"
+    )
     banner_text = (
         f"[bold cyan]Bot:[/bold cyan] {bot}\n"
         f"[bold cyan]Mode:[/bold cyan] {mode}\n"
@@ -278,6 +385,7 @@ def start(
         f"[bold cyan]Min Edge:[/bold cyan] {settings.min_edge:.2%}\n"
         f"[bold cyan]Trailing Stop Loss:[/bold cyan] {tsl_text}\n"
         f"[bold cyan]Trailing Stop Win:[/bold cyan] {tsw_text}\n"
+        f"[bold cyan]Per-Position Stop:[/bold cyan] {pps_text}\n"
         f"[bold cyan]Hard Loss Limit:[/bold cyan] {_hard_loss_text(settings)}\n"
         f"[bold cyan]Risk Rule:[/bold cyan] {_risk_rule_text(settings)}\n"
         f"[bold cyan]Min Balance:[/bold cyan] {_min_balance_text(settings)}\n"
@@ -349,6 +457,7 @@ def _take_profit_text(settings: Settings) -> str:
         parts.append(f"trailing {settings.trailing_take_profit_pct:.1f}%")
     parts.append(f"ceiling {settings.take_profit_price_ceiling:.2f}")
     return ", ".join(parts)
+
 
 @app.command()
 def status() -> None:

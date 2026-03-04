@@ -19,7 +19,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, Optional
 
 import websocket  # websocket-client
 
@@ -83,6 +83,10 @@ class PolymarketFeed:
         # Re-subscribe failure tracking — force reconnect after N failures
         self._resubscribe_failures: int = 0
         self._msg_count: int = 0  # total WS messages received (diagnostic)
+
+        # Optional callback fired on price/book updates (outside the lock).
+        # Signature: callback(event_type: str, data: dict) -> None
+        self.on_price_update: Optional[Callable[[str, dict[str, Any]], None]] = None
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -528,6 +532,13 @@ class PolymarketFeed:
                 self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
+        # Fire callback outside the lock
+        cb = self.on_price_update
+        if cb is not None:
+            try:
+                cb("best_bid_ask", data)
+            except Exception:
+                logger.exception("Error in on_price_update callback")
 
     def _handle_book(self, data: dict[str, Any]) -> None:
         asset_id = data.get("asset_id", "")
@@ -557,6 +568,13 @@ class PolymarketFeed:
                     self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
+        # Fire callback outside the lock
+        cb = self.on_price_update
+        if cb is not None:
+            try:
+                cb("book", data)
+            except Exception:
+                logger.exception("Error in on_price_update callback")
 
     def _handle_price_change(self, data: dict[str, Any]) -> None:
         changes = data.get("price_changes", [])
@@ -577,7 +595,13 @@ class PolymarketFeed:
                     if best_ask > 0:
                         self._best_ask_no = best_ask
                     self._last_price_update = time.monotonic()
-
+        # Fire callback outside the lock
+        cb = self.on_price_update
+        if cb is not None:
+            try:
+                cb("price_change", data)
+            except Exception:
+                logger.exception("Error in on_price_update callback")
     def _handle_last_trade(self, data: dict[str, Any]) -> None:
         with self._lock:
             self._last_trade_price = _safe_float(data.get("price"))

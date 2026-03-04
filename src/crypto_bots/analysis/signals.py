@@ -7,11 +7,23 @@ from ..core.models import Signal, StrategyDecision
 
 
 class SignalEngine:
-    MOMENTUM_WEIGHT: float = 0.35
-    ORDERBOOK_WEIGHT: float = 0.35
-    ODDS_WEIGHT: float = 0.30
+    """Value-first signal engine for 5-minute binary prediction markets.
+
+    Primary strategy: buy cheap tokens (favorable risk/reward) rather than
+    chasing momentum.  Momentum serves as a confirmation gate, not a driver.
+
+    Weight allocation:
+      - Value signal  (40%): buy whichever token is cheap
+      - Orderbook     (25%): market microstructure confirmation
+      - Momentum      (20%): confirmation / gate — don't fight strong trends
+      - Odds edge     (15%): our model probability vs market price
+    """
+
+    VALUE_WEIGHT: float = 0.40
+    ORDERBOOK_WEIGHT: float = 0.25
+    MOMENTUM_WEIGHT: float = 0.20
+    ODDS_WEIGHT: float = 0.15
     DECISION_THRESHOLD: float = 0.20
-    REVERSION_WEIGHT: float = 0.15
 
     def __init__(self, console: BotConsole, min_edge: float = 0.10):
         self.console: BotConsole = console
@@ -26,35 +38,112 @@ class SignalEngine:
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
-        momentum_signal, momentum_note = self._momentum_signal(indicators)
+        # Primary signal: token value (buy cheap side)
+        value_signal, value_note = self._value_signal(
+            market_odds, time_remaining_seconds
+        )
+
+        # Secondary: orderbook microstructure
         orderbook_signal, orderbook_note = self._orderbook_signal(orderbook_metrics)
 
-        technical_bias = self._clamp((momentum_signal + orderbook_signal) / 2.0)
+        # Confirmation gate: momentum (retooled — confirms value direction)
+        momentum_signal, momentum_note = self._momentum_confirmation(
+            indicators, market_odds
+        )
+
+        # Independent probability estimate from BTC position (RSI-like
+        # window score).  Previous version derived probability from the
+        # value signal itself, causing circular amplification: value→bias→
+        # odds→combined all reinforced the same direction.
+        rsi = float(indicators.get("rsi_14", 50.0))
         technical_up_probability = self._clamp(
-            0.5 + 0.5 * technical_bias, minimum=0.0, maximum=1.0
+            0.10 + 0.80 * (rsi / 100.0), minimum=0.05, maximum=0.95
         )
-
         market_signal, edge_up, edge_down, market_note = self._market_odds_signal(
-            technical_up_probability,
-            market_odds,
+            technical_up_probability, market_odds
         )
 
-        reversion_signal, reversion_note = self._mean_reversion_signal(
-            market_odds, indicators, time_remaining_seconds
-        )
+        # Phase-based entry gating
+        phase, phase_note = self._entry_phase(market_odds, time_remaining_seconds)
 
+        # Weighted combination
         combined_score = (
-            self.MOMENTUM_WEIGHT * momentum_signal
+            self.VALUE_WEIGHT * value_signal
             + self.ORDERBOOK_WEIGHT * orderbook_signal
+            + self.MOMENTUM_WEIGHT * momentum_signal
             + self.ODDS_WEIGHT * market_signal
-            + self.REVERSION_WEIGHT * reversion_signal
         )
         combined_score = self._clamp(combined_score)
 
-        if combined_score > self.DECISION_THRESHOLD:
+        # Position-based dampening: when BTC is far from beat, token
+        # pricing reflects fundamental probability.  Contrarian value
+        # buys become progressively riskier because the cheap token is
+        # cheap for a REASON (BTC is strongly directional).
+        rsi_distance = abs(rsi - 50.0)
+        if rsi_distance <= 20:        # RSI 30-70: near beat
+            position_factor = 1.0
+        elif rsi_distance <= 30:      # RSI 20-30 or 70-80: moderate
+            position_factor = 0.5
+        elif rsi_distance <= 40:      # RSI 10-20 or 80-90: strong
+            position_factor = 0.15
+        else:                         # RSI <10 or >90: extreme
+            position_factor = 0.0
+        combined_score *= position_factor
+
+        # Direction-dependent threshold: the token we'd BUY determines
+        # the conviction bar, not the cheapest token on either side.
+        up_price = self._get_up_price(market_odds)
+        if combined_score > 0:
+            buy_price = up_price              # buying UP
+        elif combined_score < 0:
+            buy_price = 1.0 - up_price        # buying DOWN
+        else:
+            buy_price = 0.50
+        if buy_price < 0.30:
+            effective_threshold = 0.10         # deep value — low bar
+        elif buy_price < 0.40:
+            effective_threshold = 0.15         # value zone
+        elif buy_price < 0.50:
+            effective_threshold = self.DECISION_THRESHOLD  # fair value
+        else:
+            effective_threshold = 0.40         # expensive — very high bar
+
+        # Hard momentum gate: block entries when BTC is moving strongly
+        # AGAINST the value direction.  In 5-minute binary markets,
+        # fighting a >0.10% per-minute trend is a knife-catch —
+        # the cheap token is cheap because BTC is running away from beat.
+        # Soft 20% weight was insufficient; this hard gate prevents entry.
+        roc = float(indicators.get("roc_5", 0.0))
+        momentum_blocked = False
+        if combined_score > 0 and roc < -0.10:
+            # Want to buy UP but BTC dropping hard
+            momentum_blocked = True
+        elif combined_score < 0 and roc > 0.10:
+            # Want to buy DOWN but BTC surging hard
+            momentum_blocked = True
+
+        # Phase gating: Watch/Scout restrict entries; Exit blocks all.
+        # WATCH: deep value only — token must be < $0.30 (3.3:1+ payout).
+        # SCOUT: moderate value — token must be < $0.40.
+        # Previous gate used 0.45 which let nearly everything through,
+        # causing 100% of trades to fire in WATCH phase (first 10 seconds).
+        cheap_price = min(up_price, 1.0 - up_price)
+        if phase == "EXIT":
+            action = "HOLD"
+            edge = max(0.0, edge_up, edge_down)
+        elif phase == "WATCH" and cheap_price >= 0.30:
+            action = "HOLD"
+            edge = max(0.0, edge_up, edge_down)
+        elif phase == "SCOUT" and cheap_price >= 0.40:
+            action = "HOLD"
+            edge = max(0.0, edge_up, edge_down)
+        elif momentum_blocked:
+            action = "HOLD"
+            edge = max(0.0, edge_up, edge_down)
+        elif combined_score > effective_threshold:
             action = "BUY_UP"
             edge = max(0.0, edge_up)
-        elif combined_score < -self.DECISION_THRESHOLD:
+        elif combined_score < -effective_threshold:
             action = "BUY_DOWN"
             edge = max(0.0, edge_down)
         else:
@@ -63,9 +152,9 @@ class SignalEngine:
 
         signals = [
             Signal(
-                name="btc_momentum",
-                value=momentum_signal,
-                confidence=abs(momentum_signal),
+                name="token_value",
+                value=value_signal,
+                confidence=abs(value_signal),
                 timestamp=timestamp,
             ),
             Signal(
@@ -75,88 +164,174 @@ class SignalEngine:
                 timestamp=timestamp,
             ),
             Signal(
+                name="momentum_confirm",
+                value=momentum_signal,
+                confidence=abs(momentum_signal),
+                timestamp=timestamp,
+            ),
+            Signal(
                 name="market_odds_edge",
                 value=market_signal,
                 confidence=abs(market_signal),
                 timestamp=timestamp,
             ),
-            Signal(
-                name="mean_reversion",
-                value=reversion_signal,
-                confidence=abs(reversion_signal),
-                timestamp=timestamp,
-            ),
         ]
 
+        momentum_gate_note = " [MOMENTUM BLOCKED]" if momentum_blocked else ""
         reason = (
-            f"{momentum_note}. {orderbook_note}. {market_note}. "
-            f"{reversion_note}. "
-            f"Overall score is {combined_score:+.2f}, so action is {action}."
+            f"{value_note}. {orderbook_note}. {momentum_note}. "
+            f"{market_note}. {phase_note}.{momentum_gate_note} "
+            f"Score {combined_score:+.2f} vs threshold {effective_threshold:.2f}, "
+            f"action is {action}."
         )
 
         return StrategyDecision(
             action=action, edge=edge, signals=signals, reason=reason
         )
 
-    def _momentum_signal(self, indicators: dict[str, float]) -> tuple[float, str]:
-        """Trend-following momentum signal for 5-min binary markets.
+    # ------------------------------------------------------------------
+    # Value signal (PRIMARY — 40% weight)
+    # ------------------------------------------------------------------
 
-        Uses window-based data (BTC position relative to beat price, short/
-        long averages, rate of change).  Higher scores = bullish = BUY_UP.
+    def _value_signal(
+        self,
+        market_odds: dict[str, float],
+        time_remaining_seconds: int,
+    ) -> tuple[float, str]:
+        """Value-based signal: buy cheap tokens, avoid expensive ones.
+
+        Core insight for binary markets: token price IS risk/reward.
+        At $0.30 you get 3.3:1 payout (only need 30% accuracy).
+        At $0.70 you get 1.4:1 payout (need 70% accuracy).
+
+        Positive score = buy UP tokens (they're cheap).
+        Negative score = buy DOWN tokens (they're cheap).
+        Zero = neither side offers value.
         """
-        rsi = float(indicators.get("rsi_14", 50.0))
-        ema_short = float(indicators.get("ema_9", 0.0))
-        ema_long = float(indicators.get("ema_21", 0.0))
-        close_price = float(indicators.get("close", 0.0))
+        up_price = self._get_up_price(market_odds)
+        down_price = 1.0 - up_price
+
+        # Which side is cheaper?
+        if up_price < down_price:
+            cheap_side = "UP"
+            cheap_price = up_price
+        else:
+            cheap_side = "DOWN"
+            cheap_price = down_price
+
+        # Value score: stronger as tokens get cheaper.
+        # At 0.50 -> magnitude = 0 (no value edge, fair coin flip)
+        # At 0.35 -> magnitude = 0.50 (moderate value)
+        # At 0.25 -> magnitude = 0.83 (strong value)
+        # At 0.20 -> magnitude = 1.00 (max value)
+        value_magnitude = max(0.0, (0.50 - cheap_price) / 0.30)
+        value_magnitude = min(1.0, value_magnitude)
+
+        # Direction: positive = buy UP, negative = buy DOWN
+        if cheap_side == "DOWN":
+            score = -value_magnitude
+        else:
+            score = value_magnitude
+
+        # Time decay: value signal is stronger early (more time for
+        # reversion) and weaker late (less time for recovery).
+        if time_remaining_seconds > 200:
+            time_factor = 1.0  # full conviction early
+        elif time_remaining_seconds > 120:
+            time_factor = 0.7  # moderate
+        elif time_remaining_seconds > 90:
+            time_factor = 0.4  # winding down
+        else:
+            time_factor = 0.0  # exit window, no new value buys
+
+        score *= time_factor
+
+        # Hard block: if neither side is cheap, zero signal
+        if cheap_price >= 0.50:
+            score = 0.0
+            note = (
+                f"Value: no cheap tokens (UP=${up_price:.2f}, DOWN=${down_price:.2f})"
+            )
+        else:
+            payout = 1.0 / cheap_price if cheap_price > 0 else 0.0
+            note = (
+                f"Value: {cheap_side} at ${cheap_price:.2f} "
+                f"({payout:.1f}:1 payout, score {score:+.2f})"
+            )
+
+        return self._clamp(score), note
+
+    # ------------------------------------------------------------------
+    # Momentum confirmation (GATE — 20% weight)
+    # ------------------------------------------------------------------
+
+    def _momentum_confirmation(
+        self,
+        indicators: dict[str, float],
+        market_odds: dict[str, float],
+    ) -> tuple[float, str]:
+        """Momentum as a confirmation gate, not a primary driver.
+
+        Checks if momentum is ALIGNED with the value direction:
+        - If value says buy UP (UP is cheap), good momentum = BTC
+          recovering toward beat or downward momentum stalling.
+        - If value says buy DOWN, good momentum = BTC pulling back
+          from beat or upward momentum stalling.
+
+        Positive = momentum aligns with value (safe to enter).
+        Zero = momentum neutral (still OK to enter).
+        Negative = momentum opposes value (reduce size / wait).
+        """
         roc = float(indicators.get("roc_5", 0.0))
+        rsi = float(indicators.get("rsi_14", 50.0))
 
-        # Position component: BTC above beat → bullish (trend-following).
-        # rsi_14 is repurposed as a 0-100 window position score.
-        position_component = 0.0
-        if rsi >= 70.0:
-            position_component = 1.0   # well above beat
-        elif rsi >= 55.0:
-            position_component = 0.4   # above beat
-        elif rsi <= 30.0:
-            position_component = -1.0  # well below beat
-        elif rsi <= 45.0:
-            position_component = -0.4  # below beat
+        up_price = self._get_up_price(market_odds)
+        value_is_up = up_price < 0.50  # value direction
 
-        # Trend component: short avg > long avg = accelerating.
-        trend_component = 0.0
-        if close_price > 0 and ema_short > 0 and ema_long > 0:
-            if close_price > ema_short > ema_long:
-                trend_component = 0.5
-            elif close_price < ema_short < ema_long:
-                trend_component = -0.5
-            elif ema_short > ema_long:
-                trend_component = 0.2
-            elif ema_short < ema_long:
-                trend_component = -0.2
+        # Strong persistent trend — potential falling knife
+        strong_trend = abs(roc) > 0.10
 
-        # Rate of change component: strong recent moves.
-        roc_component = 0.0
-        if roc > 0.05:
-            roc_component = min(0.5, roc * 5.0)   # +0.1% → 0.5
-        elif roc < -0.05:
-            roc_component = max(-0.5, roc * 5.0)  # -0.1% → -0.5
+        if value_is_up:
+            # We want to buy UP. BTC recovering (roc > 0) confirms value.
+            if roc > 0.02:
+                score = 0.5
+                note = "Momentum: BTC recovering toward beat (confirming UP value)"
+            elif abs(roc) <= 0.02:
+                score = 0.2
+                note = "Momentum: stalled, possible reversal toward beat"
+            elif strong_trend:
+                score = -0.6
+                note = (
+                    f"Momentum: strong move away from beat "
+                    f"(ROC {roc:+.2f}%) — knife-catch risk"
+                )
+            else:
+                score = -0.3
+                note = "Momentum: drifting against value direction"
+        else:
+            # We want to buy DOWN. BTC pulling back (roc < 0) confirms value.
+            if roc < -0.02:
+                score = -0.5
+                note = "Momentum: BTC pulling back from beat (confirming DOWN value)"
+            elif abs(roc) <= 0.02:
+                score = -0.2
+                note = "Momentum: stalled, possible reversal from beat"
+            elif strong_trend:
+                score = 0.6
+                note = (
+                    f"Momentum: strong move above beat "
+                    f"(ROC {roc:+.2f}%) — knife-catch risk"
+                )
+            else:
+                score = 0.3
+                note = "Momentum: drifting against value direction"
 
-        momentum_score = self._clamp(
-            position_component + trend_component + roc_component
-        )
+        note += f" (pos {rsi:.0f}, roc {roc:+.2f}%)"
+        return self._clamp(score), note
 
-        direction = (
-            "upward"
-            if momentum_score > 0.1
-            else "downward"
-            if momentum_score < -0.1
-            else "flat"
-        )
-        note = (
-            f"Window momentum {direction} "
-            f"(pos {rsi:.0f}, trend {trend_component:+.1f}, roc {roc:+.2f}%)"
-        )
-        return momentum_score, note
+    # ------------------------------------------------------------------
+    # Orderbook signal (SECONDARY — 25% weight, unchanged logic)
+    # ------------------------------------------------------------------
 
     def _orderbook_signal(
         self, orderbook_metrics: dict[str, float]
@@ -180,20 +355,16 @@ class SignalEngine:
         )
         return orderbook_score, f"{note} (imbalance {imbalance:.2f})"
 
+    # ------------------------------------------------------------------
+    # Market odds signal (TERTIARY — 15% weight)
+    # ------------------------------------------------------------------
+
     def _market_odds_signal(
         self,
         technical_up_probability: float,
         market_odds: dict[str, float],
     ) -> tuple[float, float, float, str]:
-        market_up_probability = float(
-            market_odds.get(
-                "up_probability",
-                market_odds.get("yes_price", market_odds.get("up_price", 0.5)),
-            )
-        )
-        market_up_probability = self._clamp(
-            market_up_probability, minimum=0.0, maximum=1.0
-        )
+        market_up_probability = self._get_up_price(market_odds)
         market_down_probability = 1.0 - market_up_probability
 
         technical_down_probability = 1.0 - technical_up_probability
@@ -202,57 +373,68 @@ class SignalEngine:
 
         if edge_up > self.min_edge:
             odds_score = self._clamp(edge_up / self.min_edge)
-            note = f"Our model sees better UP value ({technical_up_probability:.0%} vs market {market_up_probability:.0%})"
+            note = (
+                f"Our model sees better UP value "
+                f"({technical_up_probability:.0%} vs market "
+                f"{market_up_probability:.0%})"
+            )
         elif edge_down > self.min_edge:
             odds_score = -self._clamp(edge_down / self.min_edge)
-            note = f"Our model sees better DOWN value ({technical_down_probability:.0%} vs market {market_down_probability:.0%})"
+            note = (
+                f"Our model sees better DOWN value "
+                f"({technical_down_probability:.0%} vs market "
+                f"{market_down_probability:.0%})"
+            )
         else:
             odds_score = 0.0
-            note = f"Market odds are close to our view ({technical_up_probability:.0%} vs market {market_up_probability:.0%})"
+            note = (
+                f"Market odds are close to our view "
+                f"({technical_up_probability:.0%} vs market "
+                f"{market_up_probability:.0%})"
+            )
 
         return odds_score, edge_up, edge_down, note
 
-    def _mean_reversion_signal(
+    # ------------------------------------------------------------------
+    # Entry phase gating
+    # ------------------------------------------------------------------
+
+    def _entry_phase(
         self,
         market_odds: dict[str, float],
-        indicators: dict[str, float],
         time_remaining_seconds: int,
-    ) -> tuple[float, str]:
-        """Contrarian signal at price extremes in early window.
+    ) -> tuple[str, str]:
+        """Determine the current entry phase based on time remaining.
 
-        Fires when: market deviates > 0.20 from 0.50, we're in the first
-        2 minutes (> 180s remaining), and momentum has stalled (|ROC| < 0.02).
+        Returns (phase_name, description) where phase_name is one of:
+          WATCH  (300-240s): Observe only. Buy only deep value (< $0.30).
+          SCOUT  (240-180s): Buy if tokens < $0.40 and momentum stalling.
+          ACTIVE (180-90s):  Normal value-based trading.
+          EXIT   (90-0s):    No new entries. Manage existing positions.
         """
-        market_up = float(
+        if time_remaining_seconds >= 260:
+            return "WATCH", "Phase: WATCH (observing, deep-value only)"
+        elif time_remaining_seconds >= 200:
+            return "SCOUT", "Phase: SCOUT (value buys with confirmation)"
+        elif time_remaining_seconds >= 90:
+            return "ACTIVE", "Phase: ACTIVE (normal value trading)"
+        else:
+            return "EXIT", "Phase: EXIT (no new entries)"
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _get_up_price(market_odds: dict[str, float]) -> float:
+        """Extract and clamp the UP token price from market odds."""
+        raw = float(
             market_odds.get(
                 "up_probability",
                 market_odds.get("yes_price", market_odds.get("up_price", 0.5)),
             )
         )
-        market_up = self._clamp(market_up, minimum=0.0, maximum=1.0)
-        deviation = market_up - 0.50
-        roc = float(indicators.get("roc_5", 0.0))
-
-        # Gate 1: must be in first 2 minutes of window
-        if time_remaining_seconds < 180:
-            return 0.0, "Reversion: outside early window"
-
-        # Gate 2: market price must be extreme (> 0.20 from midpoint)
-        if abs(deviation) < 0.20:
-            return 0.0, f"Reversion: deviation {deviation:+.2f} not extreme"
-
-        # Gate 3: momentum must be stalled
-        if abs(roc) >= 0.02:
-            return 0.0, f"Reversion: momentum still active (ROC {roc:+.3f}%)"
-
-        # Contrarian score: positive deviation → sell UP (negative score)
-        score = self._clamp(-deviation * 2.0)
-        side = "DOWN" if deviation > 0 else "UP"
-        note = (
-            f"Reversion: extreme {deviation:+.2f}, stalled momentum → "
-            f"contrarian {side} (score {score:+.2f})"
-        )
-        return score, note
+        return max(0.0, min(1.0, raw))
 
     @staticmethod
     def _clamp(value: float, minimum: float = -1.0, maximum: float = 1.0) -> float:
