@@ -14,9 +14,9 @@ Layout (every section has a fixed or ratio size — nothing shifts):
     ├────────────────┬─────────────────────────────────────┤
     │ Positions      │ Trades                              │  size 14
     ├────────────────┴─────────────────────────────────────┤
-    │ Logs (tailed activity feed)                          │  ratio 1 (fills)
+    │ Logs (tailed activity feed)                          │  ratio 1 (¾ remaining)
     ├────────────────┬─────────────────────────────────────┤
-    │ Configuration  │ Analysis                            │  size 12
+    │ Configuration  │ Analysis                            │  size 12 + ¼ logs
     └────────────────┴─────────────────────────────────────┘
     │ > command input                                      │  size 1
 """
@@ -53,38 +53,12 @@ class DynamicStatusLine:
         s = self._s
         text = Text()
 
-        # ── Row 1: countdown │ status │ BTC price │ UP/DOWN prices ──
+        # ── Compute live data first (needed for both display and outcome) ──
         now = datetime.now(timezone.utc)
         end = s.get("market_end_time")
         start = s.get("market_start_time")
 
-        if end is not None:
-            if start is not None and now < start:
-                secs = max(0, int((start - now).total_seconds()))
-                label = f"Opens in {self._fmt(secs)}"
-                t_style = "bold cyan"
-            else:
-                secs = max(0, int((end - now).total_seconds()))
-                if secs == 0:
-                    label, t_style = "CLOSED", "bold red"
-                elif secs <= 15:
-                    label, t_style = self._fmt(secs), "bold red"
-                elif secs <= 60:
-                    label, t_style = self._fmt(secs), "bold yellow"
-                else:
-                    label, t_style = self._fmt(secs), "bold green"
-        else:
-            label, t_style = "Waiting for market", "dim"
-
-        text.append(f"\u23f1  {label}", style=t_style)
-
-        sep = "  \u2502  "
-        text.append(sep, style="dim")
-        ms = s.get("market_status", "UNKNOWN")
-        text.append(ms, style="bold green" if ms == "ACTIVE" else "bold red")
-
         # BTC price — read from live feed at 4fps, fall back to snapshot
-        text.append(sep, style="dim")
         crypto_feed = s.get("crypto_feed")
         binance_feed = s.get("binance_feed")
         btc = 0.0
@@ -101,17 +75,7 @@ class DynamicStatusLine:
         if pc == 0.0:
             pc = s.get("price_change_5min", 0.0)
 
-        if pc > 0:
-            trend, pc_style = "\u2191", "green"
-        elif pc < 0:
-            trend, pc_style = "\u2193", "red"
-        else:
-            trend, pc_style = "\u2192", "cyan"
-        text.append(f"BTC ${btc:,.2f} ", style="bold white")
-        text.append(f"{trend} {pc:+.2f}%", style=pc_style)
-
-        # UP / DOWN prices — prefer live WS feed (4fps), fall back to
-        # REST-derived snapshot values when WS data is stale (>15s old).
+        # UP / DOWN prices — prefer live WS feed, fall back to REST snapshot
         poly_feed = s.get("polymarket_feed")
         up_p = 0.0
         dn_p = 0.0
@@ -127,36 +91,99 @@ class DynamicStatusLine:
             up_p = s.get("up_price", 0.0)
         if dn_p == 0.0:
             dn_p = s.get("down_price", 0.0)
+
+        # ── Row 1: countdown │ status/outcome │ BTC │ UP/DN │ Beat ──
+        # Timer label computation
+        is_closed = False
+        if end is not None:
+            if start is not None and now < start:
+                secs = max(0, int((start - now).total_seconds()))
+                label = f"Opens in {self._fmt(secs)}"
+                t_style = "bold cyan"
+            else:
+                secs = max(0, int((end - now).total_seconds()))
+                if secs == 0:
+                    label, t_style = "CLOSED", "bold red"
+                    is_closed = True
+                elif secs <= 15:
+                    label, t_style = self._fmt(secs), "bold red"
+                elif secs <= 60:
+                    label, t_style = self._fmt(secs), "bold yellow"
+                else:
+                    label, t_style = self._fmt(secs), "bold green"
+        else:
+            label, t_style = "Waiting", "dim"
+
+        sep = "  \u2502  "
+        # Timer — pad to consistent 14-char width to prevent UI shifting
+        text.append(f"\u23f1  {label:<14s}", style=t_style)
+        text.append(sep, style="dim")
+
+        # Status / Outcome — when closed, show outcome instead of duplicate
+        if is_closed:
+            entry = s.get("entry_price")
+            if entry is not None and btc > 0:
+                outcome = "UP" if btc >= entry else "DOWN"
+                arrow = "\u2191" if outcome == "UP" else "\u2193"
+                o_style = "bold green" if outcome == "UP" else "bold red"
+                text.append(f"{arrow} {outcome:<6s}", style=o_style)
+            else:
+                text.append(f"{'CLOSED':<8s}", style="bold red")
+        else:
+            ms = s.get("market_status", "UNKNOWN")
+            text.append(f"{ms:<8s}", style="bold green" if ms == "ACTIVE" else "bold red")
+
+        # BTC price with consistent right-aligned formatting
+        text.append(sep, style="dim")
+        if pc > 0:
+            trend, pc_style = "\u2191", "green"
+        elif pc < 0:
+            trend, pc_style = "\u2193", "red"
+        else:
+            trend, pc_style = "\u2192", "cyan"
+        text.append(f"BTC ${btc:>10,.2f} ", style="bold white")
+        text.append(f"{trend} {pc:+.2f}%", style=pc_style)
+
+        # UP/DN prices (already fixed-width at $X.XX)
         text.append(sep, style="dim")
         text.append(f"UP ${up_p:.2f}", style="green")
         text.append("  ", style="dim")
         text.append(f"DN ${dn_p:.2f}", style="red")
 
-        # Entry (beat) price
+        # Entry (beat) price with consistent formatting
         entry = s.get("entry_price")
         if entry is not None:
             text.append(sep, style="dim")
-            text.append(f"Beat ${entry:,.2f}", style="bold magenta")
+            text.append(f"Beat ${entry:>10,.2f}", style="bold magenta")
 
-        # ── Row 2: market question ──
+        # ── Row 2: market question (with breathing room) ──
         text.append("\n")
-        text.append(s.get("market_name", "N/A"), style="cyan")
-
+        text.append("\n")
+        text.append(s.get("market_name", "N/A"), style="bold bright_white")
+        text.append("\n")
         # ── Row 3: signals ──
         text.append("\n")
         signals = self._live_signals(now)
         if signals:
+            _SIGNAL_LABELS = {
+                "token_value": "Price",
+                "orderbook_imbalance": "Book",
+                "momentum_confirm": "Trend",
+                "market_odds_edge": "Odds",
+            }
             for i, sig in enumerate(signals):
                 if i > 0:
                     text.append(sep, style="dim")
-                name = sig.get("name", "?")
+                raw_name = sig.get("name", "?")
+                label = _SIGNAL_LABELS.get(raw_name, raw_name)
                 val = sig.get("value", 0.0)
                 conf = sig.get("confidence", 0.0)
                 v_style = "green" if val > 0.1 else "red" if val < -0.1 else "yellow"
                 c_style = "green" if conf >= 0.6 else "yellow" if conf >= 0.3 else "red"
-                text.append(f"{name} ", style="dim")
+                # Fixed-width: 5-char label + 6-char value + 6-char confidence = 17 per signal
+                text.append(f"{label:<5s} ", style="dim")
                 text.append(f"{val:+.2f}", style=v_style)
-                text.append(f" ({conf:.0%})", style=c_style)
+                text.append(f" ({conf:>3.0%})", style=c_style)
         else:
             text.append("Signals: waiting for data\u2026", style="dim")
 
@@ -316,7 +343,8 @@ class DynamicPositionsTable:
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        positions = self._s.get("positions", [])
+        open_positions = self._s.get("positions", [])
+        closed_positions = self._s.get("closed_positions", [])
 
         # Get live UP/DN prices from WebSocket feed
         poly_feed = self._s.get("polymarket_feed")
@@ -339,28 +367,39 @@ class DynamicPositionsTable:
         )
         tbl.add_column("#", style="dim", width=3)
         tbl.add_column("Dir", style="cyan", width=4)
+        tbl.add_column("Status", width=6)
         tbl.add_column("Shares", justify="right")
         tbl.add_column("Cost", justify="right")
         tbl.add_column("PnL", justify="right")
 
-        if not positions:
-            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
+        # Merge open + closed positions for display
+        all_positions = [(pos, True) for pos in open_positions] + \
+                        [(pos, False) for pos in closed_positions]
+
+        if not all_positions:
+            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
         else:
-            for idx, pos in enumerate(positions, 1):
+            for idx, (pos, is_open) in enumerate(all_positions, 1):
                 d = pos.direction if pos.direction else "\u2014"
                 dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
-                # Use live price to compute real-time PnL
-                if d == "UP" and live_up > 0:
-                    current_price = live_up
-                elif d == "DOWN" and live_dn > 0:
-                    current_price = live_dn
+                status_text = Text("OPEN", style="bold green") if is_open else Text("CLOSED", style="dim red")
+                if is_open:
+                    # Use live price to compute real-time PnL
+                    if d == "UP" and live_up > 0:
+                        current_price = live_up
+                    elif d == "DOWN" and live_dn > 0:
+                        current_price = live_dn
+                    else:
+                        current_price = pos.current_price
+                    pnl = (current_price - pos.entry_price) * pos.size
                 else:
-                    current_price = pos.current_price
-                pnl = (current_price - pos.entry_price) * pos.size
+                    # Closed position: PnL already computed
+                    pnl = pos.unrealized_pnl
 
                 tbl.add_row(
                     str(idx),
                     Text(d, style=f"bold {dc}"),
+                    status_text,
                     f"{pos.size:.1f}",
                     format_usd(pos.size * pos.entry_price),
                     Text(format_usd(pnl), style="green" if pnl >= 0 else "red"),
@@ -388,12 +427,16 @@ class BotDashboard:
         # Constrain layout to terminal height so the user never has to scroll.
         term_height = self.console.console.height
 
-        status_h = 6
+        status_h = 8
         data_h = 14
-        bottom_h = 12
+        bottom_h = 28
         command_h = 1
-        fixed = status_h + data_h + bottom_h + command_h  # 33
+        fixed = status_h + data_h + bottom_h + command_h  # 51
 
+        # Transfer a quarter of the logs space to the config/analysis row.
+        log_space = term_height - fixed
+        transfer = max(0, log_space // 4)
+        bottom_h += transfer
         # On very small terminals, shrink bottom_row and data_row so logs
         # still get at least a few lines.
         min_log_h = 5  # 3 content + 2 panel border
@@ -467,18 +510,28 @@ class BotDashboard:
 
     def _render_trades(self, state: Dict[str, Any]) -> Panel:
         trades = state.get("trades", [])
+        # Build direction -> position index mapping for Pos column
+        open_positions = state.get("positions", [])
+        closed_positions = state.get("closed_positions", [])
+        all_positions = list(open_positions) + list(closed_positions)
+        dir_to_pos: Dict[str, int] = {}
+        for idx, pos in enumerate(all_positions, 1):
+            d = getattr(pos, "direction", "")
+            if d and d not in dir_to_pos:
+                dir_to_pos[d] = idx
 
         tbl = Table(
             show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
         )
         tbl.add_column("Time", style="cyan", width=8)
         tbl.add_column("Dir", width=4)
+        tbl.add_column("Pos", style="dim", width=3)
         tbl.add_column("Shares", justify="right")
         tbl.add_column("Price", justify="right")
         tbl.add_column("Value", justify="right")
 
         if not trades:
-            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
+            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
         else:
             for trade in reversed(trades[-5:]):
                 ts = (
@@ -489,9 +542,11 @@ class BotDashboard:
                 d = getattr(trade, "direction", "\u2014")
                 dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
                 total_value = getattr(trade, "total_cost", trade.size * trade.price)
+                pos_ref = str(dir_to_pos.get(d, "\u2014"))
                 tbl.add_row(
                     ts,
                     Text(d, style=f"bold {dc}"),
+                    pos_ref,
                     f"{trade.size:.1f}",
                     f"${trade.price:.4f}",
                     format_usd(total_value),
@@ -529,71 +584,100 @@ class BotDashboard:
     def _render_config(self, state: Dict[str, Any]) -> Panel:
         cfg: Dict[str, Any] = state.get("config", {})
 
-        tbl = Table(show_header=False, expand=True, box=None, padding=(0, 1))
-        tbl.add_column("Key", style="dim", width=10)
-        tbl.add_column("Value")
+        tbl = Table(show_header=True, expand=True, box=None, padding=(0, 2))
+        tbl.add_column("Flag", style="bold yellow", width=14, no_wrap=True)
+        tbl.add_column("Value", width=18, no_wrap=True)
+        tbl.add_column("Info", style="dim", ratio=1)
 
+        def _val(v: Any, fmt: str = "", suffix: str = "") -> Text:
+            """Format a config value as styled Text."""
+            if v is None:
+                return Text("OFF", style="dim")
+            if fmt:
+                return Text(f"{v:{fmt}}{suffix}")
+            return Text(f"{v}{suffix}")
+
+        def _pct(v: Any) -> Text:
+            return _val(v, ".1f", "%") if v is not None else Text("OFF", style="dim")
+
+        def _usd(v: Any) -> Text:
+            if v is None:
+                return Text("OFF", style="dim")
+            return Text(format_usd(v))
+
+        def _section(label: str) -> None:
+            """Insert a blank row then a section header row."""
+            tbl.add_row("", "", "")
+            tbl.add_row(
+                Text(f"\u2500 {label}", style="bold cyan"),
+                "",
+                "",
+            )
+
+        # \u2500\u2500 Mode \u2500\u2500
         mode = "PAPER" if cfg.get("paper_mode", True) else "LIVE"
-        tbl.add_row("Mode", Text(mode, style="cyan" if mode == "PAPER" else "bold red"))
+        tbl.add_row(
+            "",
+            Text(mode, style="cyan" if mode == "PAPER" else "bold red"),
+            "Simulated or real-money trading",
+        )
+
+        # \u2500\u2500 Sizing \u2500\u2500
+        _section("Sizing")
         risk_pct = cfg.get("risk_pct")
         if risk_pct is not None:
-            tbl.add_row("Amount", Text(f"{risk_pct:.1f}% of balance", style="bold yellow"))
-        else:
-            tbl.add_row("Amount", format_usd(cfg.get("trade_amount", 0)))
-        tbl.add_row("Min Edge", f"{cfg.get('min_edge', 0):.2%}")
-        tbl.add_row("Max Pos", format_usd(cfg.get("max_position_per_market", 0)))
+            tbl.add_row("risk", Text(f"{risk_pct:.1f}%", style="bold yellow"), "% of balance risked per trade")
+        tbl.add_row("amount", _usd(cfg.get("trade_amount")), "Fixed $ per trade (if no risk %)")
+        tbl.add_row("edge", Text(f"{cfg.get('min_edge', 0):.0%}"), "Min edge needed to enter a trade")
+        tbl.add_row("max-pos", _usd(cfg.get("max_position_per_market")), "Max $ exposure per market")
+        tbl.add_row("reinvest", Text(f"{cfg.get('profit_reinvest_pct', 70):.0f}%"), "% of profits added to max pos")
 
-        tsl = cfg.get("trailing_stop_loss_pct")
-        tbl.add_row(
-            "Stop Loss",
-            Text(f"{tsl:.1f}%", style="magenta") if tsl else Text("OFF", style="dim"),
-        )
-        tsw = cfg.get("trailing_stop_win_pct")
-        tbl.add_row(
-            "Stop Win",
-            Text(f"{tsw:.1f}%", style="magenta") if tsw else Text("OFF", style="dim"),
-        )
-        tbl.add_row("Poll", f"{cfg.get('poll_interval', 0):.1f}s")
+        # \u2500\u2500 Protection \u2500\u2500
+        _section("Protection")
+        tbl.add_row("stop-loss", _pct(cfg.get("trailing_stop_loss_pct")), "Sell all if value drops X% from peak")
+        tbl.add_row("stop-win", _pct(cfg.get("trailing_stop_win_pct")), "Sell if profit pulls back X% from peak")
+        tbl.add_row("pp-stop", _pct(cfg.get("per_position_stop_loss_pct")), "Sell single position losing X%")
 
-        # Hard loss limit
         hl_pct = cfg.get("hard_loss_limit_pct")
         hl_usd = cfg.get("hard_loss_limit_usd")
         if hl_pct is not None or hl_usd is not None:
-            parts: list[str] = []
+            parts: List[str] = []
             if hl_pct is not None:
                 parts.append(f"{hl_pct:.1f}%")
             if hl_usd is not None:
                 parts.append(format_usd(hl_usd))
-            tbl.add_row(
-                "Hard Loss",
-                Text(" / ".join(parts), style="bold red"),
-            )
+            tbl.add_row("hard-loss", Text(" / ".join(parts), style="red"), "Shut down after losing this much")
         else:
-            tbl.add_row("Hard Loss", Text("OFF", style="dim"))
+            tbl.add_row("hard-loss", Text("OFF", style="dim"), "Shut down after losing this much")
 
-        # Risk rule + min balance
-        risk = cfg.get("risk_pct")
-        if risk is not None:
-            tbl.add_row(
-                "Risk Rule",
-                Text(f"{risk:.1f}%/trade", style="bold yellow"),
-            )
         min_bal = cfg.get("min_balance")
         min_bal_pct = cfg.get("min_balance_pct")
-        peak_bal = cfg.get("peak_balance", 0.0)
         if min_bal is not None or min_bal_pct is not None:
-            parts_mb: list[str] = []
+            parts_mb: List[str] = []
             if min_bal is not None:
                 parts_mb.append(format_usd(min_bal))
             if min_bal_pct is not None:
-                pct_floor = peak_bal * min_bal_pct / 100.0 if peak_bal > 0 else 0.0
-                parts_mb.append(f"{min_bal_pct:.0f}%={format_usd(pct_floor)}")
-            tbl.add_row(
-                "Min Bal",
-                Text(" / ".join(parts_mb), style="bold red"),
-            )
+                parts_mb.append(f"{min_bal_pct:.0f}%")
+            tbl.add_row("min-balance", Text(" / ".join(parts_mb), style="red"), "Shut down if balance drops here")
         else:
-            tbl.add_row("Min Bal", Text("OFF", style="dim"))
+            tbl.add_row("min-balance", Text("OFF", style="dim"), "Shut down if balance drops here")
+
+        tbl.add_row("max-failures", Text(str(cfg.get("max_order_failures", 5))), "Skip market after N failed orders")
+
+        # \u2500\u2500 Take Profit \u2500\u2500
+        _section("Take Profit")
+        tbl.add_row("tp", _pct(cfg.get("take_profit_pct")), "Sell when profit exceeds X%")
+        tbl.add_row("tp-final", _pct(cfg.get("take_profit_pct_final")), "Level 2: sell remainder at X%")
+        tbl.add_row("tp-partial", Text(f"{cfg.get('take_profit_partial_pct', 50):.0f}%"), "% of position sold at level 1")
+        tbl.add_row("tp-ceiling", Text(f"{cfg.get('take_profit_price_ceiling', 0.85):.2f}"), "Force sell if token price hits this")
+        tbl.add_row("trailing-tp", _pct(cfg.get("trailing_take_profit_pct")), "Trail peak profit, sell on X% pullback")
+        tbl.add_row("tp-cooldown", Text(f"{cfg.get('tp_cooldown_seconds', 0):.0f}s"), "Wait before re-entering after TP")
+
+        # \u2500\u2500 Other \u2500\u2500
+        _section("Other")
+        tbl.add_row("hold-exit-loss", Text(f"{cfg.get('hold_exit_loss_pct', 12):.1f}%"), "Exit HOLD positions losing X%")
+        tbl.add_row("hold-exit-time", Text(f"{cfg.get('hold_exit_time_threshold', 120)}s"), "Exit HOLD with <Ns left + any loss")
+        tbl.add_row("poll", Text(f"{cfg.get('poll_interval', 10):.1f}s"), "Seconds between market checks")
 
         return Panel(tbl, title="[bold cyan]Config[/bold cyan]")
 
@@ -602,36 +686,38 @@ class BotDashboard:
     # ------------------------------------------------------------------ #
 
     def _render_analysis(self, state: Dict[str, Any]) -> Panel:
-        analysis_log: List[str] = state.get("analysis_log", [])
+        entries: List[Any] = state.get("analysis_entries", [])
 
-        content = Text()
-        if not analysis_log:
-            content.append("Waiting for analysis data\u2026", style="dim")
-        else:
-            for i, line in enumerate(analysis_log):
-                if i > 0:
-                    content.append("\n")
+        if not entries:
+            content = Text("Waiting for analysis data\u2026", style="dim")
+            return Panel(
+                content,
+                title="[bold cyan]Analysis[/bold cyan]",
+                subtitle="[dim]momentum \u2022 strategy \u2022 risk[/dim]",
+            )
 
-                lower = line.lower()
-                if "stop fired" in lower:
-                    style = "bold red"
-                elif any(kw in lower for kw in ("upward", "buying", "buy_up")):
-                    style = "green"
-                elif any(kw in lower for kw in ("downward", "selling", "buy_down")):
-                    style = "red"
-                elif "hold" in lower or "neutral" in lower or "balanced" in lower:
-                    style = "yellow"
-                elif "trailing" in lower:
-                    style = "magenta"
-                else:
-                    style = "cyan"
+        tbl = Table(
+            show_header=False,
+            show_edge=False,
+            box=None,
+            padding=(0, 2),
+            expand=True,
+        )
+        tbl.add_column("label", style="dim", width=12, no_wrap=True)
+        tbl.add_column("value", ratio=1)
 
-                content.append(line, style=style)
+        for entry in entries:
+            if entry is None:
+                # Section separator — blank row + header
+                tbl.add_row("", "")
+                continue
+            label, value, style = entry
+            tbl.add_row(f"{label}:", f"[{style}]{value}[/{style}]")
 
         return Panel(
-            content,
+            tbl,
             title="[bold cyan]Analysis[/bold cyan]",
-            subtitle="[dim]momentum \u2022 orderbook \u2022 odds \u2022 decision[/dim]",
+            subtitle="[dim]momentum \u2022 strategy \u2022 risk[/dim]",
         )
 
     # ------------------------------------------------------------------ #

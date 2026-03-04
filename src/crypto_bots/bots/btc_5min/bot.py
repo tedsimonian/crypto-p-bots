@@ -59,6 +59,7 @@ class BTC5MinBot(BaseBot):
         # Event-driven architecture
         self.event_bus: EventBus | None = None
         self._last_periodic_check: float = 0.0  # monotonic ts for periodic tasks
+        self._last_dashboard_rebuild: float = 0.0  # monotonic ts for dashboard state rebuilds
 
         self.current_market: MarketInfo | None = None
         self.current_market_entry_price: float | None = None
@@ -426,15 +427,21 @@ class BTC5MinBot(BaseBot):
         """Run time-based periodic tasks that don't need every event.
 
         Called on every loop iteration (event or heartbeat).  Each task
-        checks its own cadence internally.
+        checks its own cadence internally.  Dashboard state is rebuilt
+        every 2s (between rebuilds, Rich Live auto-refreshes Dynamic*
+        classes at 4fps using live feed data).
         """
         elapsed = now - self._last_periodic_check
 
         # Commands: poll every iteration (~1 s heartbeat or faster on events)
         self._poll_commands()
 
-        # Dashboard: update every iteration (Rich Live handles 4 fps internally)
-        self._update_dashboard(live)
+        # Dashboard: rebuild state every 2s to pick up trades/positions/logs.
+        # Between rebuilds, Rich Live auto-refreshes at 4fps — DynamicStatusLine
+        # and DynamicPositionsTable read live prices at render time.
+        if now - self._last_dashboard_rebuild >= 2.0:
+            self._update_dashboard(live)
+            self._last_dashboard_rebuild = now
 
         if elapsed >= 5.0:
             self._last_periodic_check = now
@@ -442,7 +449,6 @@ class BTC5MinBot(BaseBot):
             self._ensure_ws_subscription()
             # Hard loss limit (balance check)
             self._check_hard_loss_limit()
-
     # ------------------------------------------------------------------
     # Interactive command callbacks
     # ------------------------------------------------------------------
@@ -653,6 +659,10 @@ class BTC5MinBot(BaseBot):
     def _wait_until_window_open(self, live: Live) -> None:
         if self.current_market is None:
             return
+        # Rich Live auto-refreshes at 4fps; DynamicStatusLine reads live
+        # countdown + prices at render time.  Only rebuild the full layout
+        # every 5s to pick up new log entries without excessive re-renders.
+        last_rebuild = 0.0
         while self.is_running and self.current_market is not None:
             remaining_to_start = (
                 self.current_market.start_time - datetime.now(timezone.utc)
@@ -660,7 +670,10 @@ class BTC5MinBot(BaseBot):
             if remaining_to_start <= 0:
                 return
             self._poll_commands()
-            self._update_dashboard(live)
+            now_mono = time.monotonic()
+            if now_mono - last_rebuild >= 5.0:
+                self._update_dashboard(live)
+                last_rebuild = now_mono
             self._sleep_with_command_polling(
                 min(self.settings.poll_interval, max(1.0, remaining_to_start))
             )
@@ -1933,6 +1946,9 @@ class BTC5MinBot(BaseBot):
             "ask_depth": 0.0,
             "pressure_ratio": 1.0,
         }
+        # Clear closed positions from previous market
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            self.execution_engine.clear_closed_positions()
     def _wait_for_resolution_window(self, market: MarketInfo) -> None:
         while self.is_running:
             seconds_since_close = (
@@ -2139,6 +2155,15 @@ class BTC5MinBot(BaseBot):
         if self.current_market is not None:
             positions = self._positions_for_market(self.current_market)
 
+        closed_positions: list["Position"] = []
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            closed_positions = self.execution_engine.get_closed_positions()
+            if self.current_market is not None:
+                closed_positions = [
+                    p for p in closed_positions
+                    if p.market_slug == self.current_market.slug
+                ]
+
         all_trades: list[Trade] = []
         total_pnl = 0.0
         win_rate = 0.0
@@ -2183,75 +2208,95 @@ class BTC5MinBot(BaseBot):
                 for signal in self.last_decision.signals
             ]
 
-        # Build analysis log for the fixed panel below positions/trades.
-        # This replaces the old console.info() calls that shifted the UI.
-        analysis_log: list[str] = []
+        # Build structured analysis entries for the dashboard panel.
+        # Each entry is (label, value, style) or None for a section break.
+        analysis_entries: list[tuple[str, str, str] | None] = []
+
+        # ── Strategy section ──
         if (
             self.indicator_engine is not None
             and self.indicator_engine.last_momentum_note
         ):
-            analysis_log.append(self.indicator_engine.last_momentum_note)
+            analysis_entries.append(("Momentum", self.indicator_engine.last_momentum_note, "cyan"))
         if self.last_decision is not None:
-            analysis_log.append(self.last_decision.reason)
-            analysis_log.append(
-                f"Action: {self.last_decision.action}  |  "
-                f"Edge: {self.last_decision.edge:.4f}  |  "
-                f"Score: {sum(s.value for s in self.last_decision.signals):+.2f}"
+            action = self.last_decision.action
+            a_style = (
+                "bold green" if "UP" in action
+                else "bold red" if "DOWN" in action
+                else "yellow"
             )
+            analysis_entries.append(("Action", action, a_style))
+            analysis_entries.append(("Edge", f"{self.last_decision.edge:.4f}", "cyan"))
+            score = sum(s.value for s in self.last_decision.signals)
+            s_style = "green" if score > 0.1 else "red" if score < -0.1 else "yellow"
+            analysis_entries.append(("Score", f"{score:+.2f}", s_style))
+            analysis_entries.append(("Reason", self.last_decision.reason, "dim"))
 
-        # Trailing stop status line
+        # ── Risk management section ──
         tsl = self.settings.trailing_stop_loss_pct
         tsw = self.settings.trailing_stop_win_pct
+        has_risk_entries = (
+            (tsl is not None or tsw is not None)
+            or self.settings.hard_loss_limit_pct is not None
+            or self.settings.hard_loss_limit_usd is not None
+            or self.settings.risk_pct is not None
+            or self.settings.min_balance is not None
+            or self.settings.min_balance_pct is not None
+        )
+        if has_risk_entries and analysis_entries:
+            analysis_entries.append(None)  # section break
+
         if tsl is not None or tsw is not None:
             if self.trailing_stop_triggered:
-                analysis_log.append(f"TRAILING STOP FIRED: {self.trailing_stop_triggered}")
+                analysis_entries.append((
+                    "STOP FIRED",
+                    self.trailing_stop_triggered,
+                    "bold red",
+                ))
             elif self.peak_position_value > 0:
-                parts = [f"Peak value: ${self.peak_position_value:.2f}"]
+                parts = [f"Peak ${self.peak_position_value:.2f}"]
                 if self.peak_position_profit > 0:
-                    parts.append(f"Peak profit: ${self.peak_position_profit:.2f}")
+                    parts.append(f"Profit ${self.peak_position_profit:.2f}")
                 if tsl is not None:
-                    parts.append(f"SL: {tsl:.1f}%")
+                    parts.append(f"SL {tsl:.1f}%")
                 if tsw is not None:
-                    parts.append(f"SW: {tsw:.1f}%")
-                analysis_log.append("Trailing: " + "  |  ".join(parts))
+                    parts.append(f"SW {tsw:.1f}%")
+                analysis_entries.append(("Trailing", "  \u2502  ".join(parts), "magenta"))
             else:
                 stops = []
                 if tsl is not None:
                     stops.append(f"loss {tsl:.1f}%")
                 if tsw is not None:
                     stops.append(f"win {tsw:.1f}%")
-                analysis_log.append(f"Trailing stops active: {', '.join(stops)} (no positions yet)")
+                analysis_entries.append(("Trailing", f"{', '.join(stops)} (waiting)", "dim"))
 
-        # Hard loss limit status line
         hl_pct = self.settings.hard_loss_limit_pct
         hl_usd = self.settings.hard_loss_limit_usd
         if hl_pct is not None or hl_usd is not None:
             if self._hard_loss_triggered:
-                analysis_log.append(f"HARD LOSS LIMIT HIT: {self._hard_loss_triggered}")
+                analysis_entries.append(("HARD LOSS", self._hard_loss_triggered, "bold red"))
             else:
-                parts: list[str] = []
+                parts_hl: list[str] = []
                 if hl_pct is not None:
                     threshold_usd = self._starting_balance * hl_pct / 100.0
-                    parts.append(f"{hl_pct:.1f}% (${threshold_usd:.2f})")
+                    parts_hl.append(f"{hl_pct:.1f}% (${threshold_usd:.2f})")
                 if hl_usd is not None:
-                    parts.append(f"${hl_usd:.2f}")
+                    parts_hl.append(f"${hl_usd:.2f}")
                 total_pnl_now = 0.0
                 if isinstance(self.execution_engine, PaperTradingEngine):
                     total_pnl_now = self.execution_engine.get_total_pnl()
-                analysis_log.append(
-                    f"Hard loss limit: {' / '.join(parts)}  |  "
-                    f"Cumulative PnL: ${total_pnl_now:+.2f}"
-                )
+                val = f"{' / '.join(parts_hl)}  \u2502  PnL ${total_pnl_now:+.2f}"
+                analysis_entries.append(("Hard Loss", val, "red"))
 
-        # Risk rule + min balance status line
         if self.settings.risk_pct is not None:
             cur_bal = self._get_current_balance()
             risk_amt = cur_bal * self.settings.risk_pct / 100.0 if cur_bal > 0 else 0.0
-            analysis_log.append(
-                f"Risk rule: {self.settings.risk_pct:.1f}% of balance  |  "
-                f"Balance: ${cur_bal:,.2f}  |  "
-                f"Per-trade: ${risk_amt:,.2f}"
-            )
+            analysis_entries.append((
+                "Risk Rule",
+                f"{self.settings.risk_pct:.1f}% \u2192 ${risk_amt:,.2f}/trade",
+                "yellow",
+            ))
+
         if self.settings.min_balance is not None or self.settings.min_balance_pct is not None:
             cur_bal = self._get_current_balance()
             eff_floor = self._get_effective_min_balance()
@@ -2259,15 +2304,16 @@ class BTC5MinBot(BaseBot):
             headroom = cur_bal - floor_val
             parts_mb: list[str] = []
             if self.settings.min_balance is not None:
-                parts_mb.append(f"flat ${self.settings.min_balance:,.2f}")
+                parts_mb.append(f"${self.settings.min_balance:,.2f}")
             if self.settings.min_balance_pct is not None:
                 pct_floor = self._peak_balance * self.settings.min_balance_pct / 100.0 if self._peak_balance > 0 else 0.0
-                parts_mb.append(f"{self.settings.min_balance_pct:.1f}% of peak ${self._peak_balance:,.2f} = ${pct_floor:,.2f}")
-            analysis_log.append(
-                f"Min balance: {' / '.join(parts_mb)}  |  "
-                f"Effective floor: ${floor_val:,.2f}  |  "
-                f"Headroom: ${headroom:,.2f}"
-            )
+                parts_mb.append(f"{self.settings.min_balance_pct:.0f}%=${format_usd(pct_floor)}")
+            h_style = "green" if headroom > 50 else "yellow" if headroom > 10 else "red"
+            analysis_entries.append((
+                "Min Bal",
+                f"{' / '.join(parts_mb)}  \u2502  Room ${headroom:,.2f}",
+                h_style,
+            ))
 
         return {
             "market_name": market_name,
@@ -2281,12 +2327,13 @@ class BTC5MinBot(BaseBot):
             "down_price": down_price,
             "signals": signals,
             "positions": positions,
+            "closed_positions": closed_positions,
             "trades": trades,
             "total_pnl": total_pnl,
             "win_rate": win_rate,
             "trades_today": len(all_trades),
             "balance": balance,
-            "analysis_log": analysis_log,
+            "analysis_entries": analysis_entries,
             "log_entries": self.console.get_recent_logs(30),
             # Feed objects for 4fps real-time reads in DynamicStatusLine
             "polymarket_feed": self.polymarket_feed,
@@ -2309,6 +2356,17 @@ class BTC5MinBot(BaseBot):
                 "min_balance": self.settings.min_balance,
                 "min_balance_pct": self.settings.min_balance_pct,
                 "peak_balance": self._peak_balance,
+                "per_position_stop_loss_pct": self.settings.per_position_stop_loss_pct,
+                "hold_exit_loss_pct": self.settings.hold_exit_loss_pct,
+                "hold_exit_time_threshold": self.settings.hold_exit_time_threshold,
+                "take_profit_pct": self.settings.take_profit_pct,
+                "take_profit_pct_final": self.settings.take_profit_pct_final,
+                "take_profit_partial_pct": self.settings.take_profit_partial_pct,
+                "take_profit_price_ceiling": self.settings.take_profit_price_ceiling,
+                "trailing_take_profit_pct": self.settings.trailing_take_profit_pct,
+                "tp_cooldown_seconds": self.settings.tp_cooldown_seconds,
+                "profit_reinvest_pct": self.settings.profit_reinvest_pct,
+                "max_order_failures": self.settings.max_order_failures,
             },
             "command_input": self.command_input,
         }

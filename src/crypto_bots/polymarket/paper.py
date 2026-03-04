@@ -48,6 +48,9 @@ class PaperTradingEngine:
         # Resolved trade PnLs
         self._resolved_pnls: list[float] = []
 
+        # Closed/resolved positions for current market (cleared on rotation)
+        self._closed_positions: list[Position] = []
+
     # ------------------------------------------------------------------
     # Trading interface (matches OrderManager)
     # ------------------------------------------------------------------
@@ -121,6 +124,18 @@ class PaperTradingEngine:
         # Credit balance
         self._balance += proceeds
         self._resolved_pnls.append(pnl)
+
+        # Track closed position before removing
+        self._closed_positions.append(Position(
+            token_id=position.token_id,
+            market_slug=position.market_slug,
+            side=position.side,
+            size=position.size,
+            entry_price=position.entry_price,
+            current_price=actual_price,
+            unrealized_pnl=pnl,
+            direction=position.direction,
+        ))
 
         # Remove position
         side = "YES" if position.direction == "UP" else "NO"
@@ -261,6 +276,19 @@ class PaperTradingEngine:
                         f"[PAPER] Lost {format_usd(abs(pnl))} on this trade"
                     )
 
+            # Track closed position for dashboard
+            settle_price = 1.0 if _side == winning_side else 0.0
+            self._closed_positions.append(Position(
+                token_id=position.token_id,
+                market_slug=position.market_slug,
+                side=position.side,
+                size=position.size,
+                entry_price=position.entry_price,
+                current_price=settle_price,
+                unrealized_pnl=pnl,
+                direction=position.direction,
+            ))
+
             self._resolved_pnls.append(pnl)
             total_pnl += pnl
             resolved_keys.append(key)
@@ -268,7 +296,6 @@ class PaperTradingEngine:
         # Remove resolved positions
         for key in resolved_keys:
             del self._positions[key]
-
         return total_pnl
 
     # ------------------------------------------------------------------
@@ -293,6 +320,15 @@ class PaperTradingEngine:
             List of currently held Position objects.
         """
         return list(self._positions.values())
+
+    def get_closed_positions(self) -> List[Position]:
+        """Return positions closed during the current market."""
+        return list(self._closed_positions)
+
+    def clear_closed_positions(self) -> None:
+        """Clear closed positions list (called on market rotation)."""
+        self._closed_positions.clear()
+
 
     def get_trade_history(self) -> List[Trade]:
         """Return all paper trades executed so far.
