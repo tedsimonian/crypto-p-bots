@@ -23,11 +23,13 @@ class TradeLogger:
         self,
         bot_prefix: str = "btc5min",
         db_dir: str = "trade_logs",
+        paper_mode: bool = True,
     ) -> None:
         self._prefix = bot_prefix
         db_path = Path(db_dir)
         db_path.mkdir(parents=True, exist_ok=True)
-        self._db_file = db_path / "trades.db"
+        db_name = "trades_paper.db" if paper_mode else "trades_live.db"
+        self._db_file = db_path / db_name
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._db_file), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")

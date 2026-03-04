@@ -146,7 +146,7 @@ class BTC5MinBot(BaseBot):
         self._last_known_balance = self._starting_balance  # seed cache for API failure fallback
 
         # SQLite trade logger
-        self.trade_logger = TradeLogger(bot_prefix="btc5min")
+        self.trade_logger = TradeLogger(bot_prefix="btc5min", paper_mode=self.settings.paper_mode)
         self.trade_logger.start_session(
             paper_mode=self.settings.paper_mode,
             trade_amount=self.settings.trade_amount,
