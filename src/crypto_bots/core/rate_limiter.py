@@ -74,8 +74,6 @@ class RateLimiter:
 # Pre-configured limiters for Polymarket APIs
 # Conservative limits: 1/30th of actual limits to avoid bot detection
 
-# CLOB API general endpoint: 9,000 req/10s → 300 req/10s
-CLOB_LIMITER = RateLimiter(max_requests=300, window_seconds=10)
 
 # Gamma API /events endpoint: 500 req/10s → 40 req/10s (conservative)
 GAMMA_LIMITER = RateLimiter(max_requests=40, window_seconds=10)

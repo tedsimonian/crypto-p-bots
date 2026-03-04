@@ -5,12 +5,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 from dotenv import load_dotenv
+from crypto_bots.core.constants import CLOB_HOST, GAMMA_HOST
+from crypto_bots.core.exceptions import ConfigError
 
-
-class ConfigError(Exception):
-    """Raised when configuration validation fails."""
-
-    pass
 
 
 @dataclass
@@ -144,8 +141,8 @@ def load_env_settings() -> EnvSettings:
         funder_address=os.getenv("FUNDER_ADDRESS", ""),
         signature_type=int(os.getenv("SIGNATURE_TYPE", "2")),
         chain_id=int(os.getenv("CHAIN_ID", "137")),
-        clob_host=os.getenv("CLOB_HOST", "https://clob.polymarket.com"),
-        gamma_host=os.getenv("GAMMA_HOST", "https://gamma-api.polymarket.com"),
+        clob_host=os.getenv("CLOB_HOST", CLOB_HOST),
+        gamma_host=os.getenv("GAMMA_HOST", GAMMA_HOST),
         heartbeat_interval=float(os.getenv("HEARTBEAT_INTERVAL", "5.0")),
     )
 

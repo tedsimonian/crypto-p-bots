@@ -18,12 +18,12 @@ from crypto_bots.core.config import Settings
 from crypto_bots.core.console import BotConsole
 from crypto_bots.core.models import MarketInfo
 from crypto_bots.core.rate_limiter import GAMMA_LIMITER
+from crypto_bots.core.constants import BTC_5MIN_SLUG_PREFIX
 
 logger = logging.getLogger(__name__)
 
 _CACHE_TTL_SECONDS = 30
 _WINDOW_SECONDS = 300
-_SLUG_PREFIX = "btc-updown-5m-"
 
 
 class MarketDiscovery:
@@ -59,7 +59,7 @@ class MarketDiscovery:
 
         markets: list[MarketInfo] = []
         for window_ts in [current_window, next_window]:
-            slug = f"{_SLUG_PREFIX}{window_ts}"
+            slug = f"{BTC_5MIN_SLUG_PREFIX}{window_ts}"
             market = self._fetch_market_by_slug(slug)
             if market is not None:
                 markets.append(market)
@@ -206,7 +206,7 @@ class MarketDiscovery:
 
         slug = raw.get("slug", "")
         if not slug:
-            slug = f"{_SLUG_PREFIX}{condition_id[:12]}"
+            slug = f"{BTC_5MIN_SLUG_PREFIX}{condition_id[:12]}"
 
         is_active = raw.get("active", True) and not raw.get("closed", False)
         accepting = raw.get("acceptingOrders")

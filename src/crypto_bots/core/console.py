@@ -138,24 +138,6 @@ def format_usd(amount: float) -> str:
     return f"${amount:.2f}"
 
 
-def format_probability(prob: float) -> str:
-    """Format probability as percentage string.
-
-    Args:
-        prob: Probability value between 0.0 and 1.0
-
-    Returns:
-        Formatted string like "52% chance"
-
-    Examples:
-        >>> format_probability(0.52)
-        '52% chance'
-        >>> format_probability(0.95)
-        '95% chance'
-    """
-    percentage = int(round(prob * 100))
-    return f"{percentage}% chance"
-
 
 def setup_logging(verbose: bool, console: Console | None = None) -> None:
     """Configure Python logging with RichHandler.

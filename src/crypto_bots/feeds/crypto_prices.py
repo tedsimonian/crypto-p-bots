@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 import websocket  # websocket-client
 
 from crypto_bots.core.models import CandleData
+from crypto_bots.core.utils import safe_float
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +232,7 @@ class CryptoPriceFeed:
             payload = data.get("payload", {})
             symbol = payload.get("symbol", "")
             if symbol.lower() == self.symbol:
-                value = _safe_float(payload.get("value"))
+                value = safe_float(payload.get("value"))
                 if value > 0:
                     now = time.monotonic()
                     with self._lock:
@@ -272,8 +273,3 @@ class CryptoPriceFeed:
                 break
 
 
-def _safe_float(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0

@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 import websocket  # websocket-client
+from crypto_bots.core.utils import safe_float
 
 logger = logging.getLogger(__name__)
 
@@ -519,8 +520,8 @@ class PolymarketFeed:
 
     def _handle_best_bid_ask(self, data: dict[str, Any]) -> None:
         asset_id = data.get("asset_id", "")
-        best_bid = _safe_float(data.get("best_bid"))
-        best_ask = _safe_float(data.get("best_ask"))
+        best_bid = safe_float(data.get("best_bid"))
+        best_ask = safe_float(data.get("best_ask"))
         with self._lock:
             if asset_id == self._token_id_yes:
                 self._best_bid_yes = best_bid
@@ -547,8 +548,8 @@ class PolymarketFeed:
         ts = data.get("timestamp", "")
 
         # Extract best bid/ask from the full book
-        best_bid = _safe_float(bids[0]["price"]) if bids else 0.0
-        best_ask = _safe_float(asks[0]["price"]) if asks else 0.0
+        best_bid = safe_float(bids[0]["price"]) if bids else 0.0
+        best_ask = safe_float(asks[0]["price"]) if asks else 0.0
 
         with self._lock:
             if asset_id == self._token_id_yes:
@@ -581,8 +582,8 @@ class PolymarketFeed:
         with self._lock:
             for change in changes:
                 asset_id = change.get("asset_id", "")
-                best_bid = _safe_float(change.get("best_bid"))
-                best_ask = _safe_float(change.get("best_ask"))
+                best_bid = safe_float(change.get("best_bid"))
+                best_ask = safe_float(change.get("best_ask"))
                 if asset_id == self._token_id_yes:
                     if best_bid > 0:
                         self._best_bid_yes = best_bid
@@ -604,13 +605,8 @@ class PolymarketFeed:
                 logger.exception("Error in on_price_update callback")
     def _handle_last_trade(self, data: dict[str, Any]) -> None:
         with self._lock:
-            self._last_trade_price = _safe_float(data.get("price"))
+            self._last_trade_price = safe_float(data.get("price"))
             self._last_trade_side = data.get("side", "")
-            self._last_trade_size = _safe_float(data.get("size"))
+            self._last_trade_size = safe_float(data.get("size"))
 
 
-def _safe_float(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0

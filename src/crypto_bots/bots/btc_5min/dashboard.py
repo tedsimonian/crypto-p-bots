@@ -245,7 +245,7 @@ class DynamicStatusLine:
         entry_price = s.get("entry_price")
         if entry_price and entry_price > 0:
             pct_from_beat = ((btc - entry_price) / entry_price) * 100.0
-            indicators["rsi_14"] = max(0.0, min(100.0, 50.0 + pct_from_beat * 500.0))
+            indicators["rsi_14"] = max(0.0, min(100.0, 50.0 + pct_from_beat * 150.0))
 
         if crypto_feed is not None and getattr(crypto_feed, "has_data", False):
             short_avg = crypto_feed.get_price_average(30.0)

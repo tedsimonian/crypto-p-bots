@@ -11,14 +11,12 @@ price changes wake the evaluation loop.
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from typing import Any
 
-logger = logging.getLogger(__name__)
 
 
 @dataclass

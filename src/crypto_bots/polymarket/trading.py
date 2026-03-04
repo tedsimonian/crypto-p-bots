@@ -9,6 +9,7 @@ from crypto_bots.core.console import BotConsole
 from crypto_bots.core.exceptions import TradingError
 from crypto_bots.core.models import BalanceInfo, MarketInfo, OrderResponse, Position, Trade
 from crypto_bots.core.rate_limiter import ORDER_LIMITER, RateLimiter
+from crypto_bots.core.utils import safe_float
 
 
 BUY = "BUY"
@@ -278,8 +279,8 @@ class OrderManager:
         # e.g. "19750000" = $19.75.  Divide by 1e6.
         _USDC_DECIMALS = 1e6
         return BalanceInfo(
-            usdc_balance=self._safe_float(raw_balance.get("balance")) / _USDC_DECIMALS,
-            usdc_allowance=self._safe_float(raw_balance.get("allowance")) / _USDC_DECIMALS,
+            usdc_balance=safe_float(raw_balance.get("balance")) / _USDC_DECIMALS,
+            usdc_allowance=safe_float(raw_balance.get("allowance")) / _USDC_DECIMALS,
         )
 
     def get_positions(self, market: MarketInfo) -> list[Position]:
@@ -304,11 +305,11 @@ class OrderManager:
                 ) from exc
 
             # Conditional token balance is also in atomic units.
-            size = self._safe_float(raw_balance.get("balance")) / 1e6
+            size = safe_float(raw_balance.get("balance")) / 1e6
             if size < _MIN_POSITION_SIZE:
                 continue  # dust remainder — too small to sell
 
-            current_price = self._safe_float(
+            current_price = safe_float(
                 self.client.get_price(token_id, SELL).get("price", 0.0)
             )
             # Look up actual entry price from recorded trades.
@@ -463,10 +464,10 @@ class OrderManager:
             if order_side != side:
                 continue
 
-            order_size = self._safe_float(
+            order_size = safe_float(
                 order.get("size", order.get("original_size", order.get("initial_size")))
             )
-            order_price = self._safe_float(order.get("price"))
+            order_price = safe_float(order.get("price"))
 
             if abs(order_size - size) <= 1e-6 and abs(order_price - price) <= 1e-6:
                 return order
@@ -530,12 +531,6 @@ class OrderManager:
             return TradingError(f"I could not {action}: {detail_text}")
         return TradingError(f"I could not {action}. Please try again in a few seconds.")
 
-    @staticmethod
-    def _safe_float(value: Any) -> float:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return 0.0
 
 
 class HeartbeatManager:

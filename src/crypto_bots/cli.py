@@ -21,6 +21,11 @@ app = typer.Typer(
     name="crypto-bot", help="Prediction market trading bots", rich_markup_mode="rich"
 )
 
+ 
+@app.callback()
+def _cli_root() -> None:
+    """Prediction market trading bots."""
+
 
 @app.command()
 def start(
@@ -458,11 +463,6 @@ def _take_profit_text(settings: Settings) -> str:
     parts.append(f"ceiling {settings.take_profit_price_ceiling:.2f}")
     return ", ".join(parts)
 
-
-@app.command()
-def status() -> None:
-    """Show bot status (placeholder)."""
-    BotConsole().info("Coming soon")
 
 
 if __name__ == "__main__":
