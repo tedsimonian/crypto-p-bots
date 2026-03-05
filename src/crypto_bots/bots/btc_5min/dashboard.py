@@ -721,6 +721,27 @@ class BotDashboard:
             tbl.add_row("ml-train-sp", Text(f"{train_ms:.0f}ms", style="dim"), "Time taken for last retrain")
             tbl.add_row("ml-latency", Text(f"{pred_ms:.1f}ms", style=latency_style), "Speed of prediction on each tick")
 
+            # Auto-Heal: Rolling Accuracy & Effective Weight
+            accuracy = ml_stats.get("rolling_accuracy", 0.5)
+            window_filled = ml_stats.get("rolling_window_filled", 0)
+            acc_style = "green" if accuracy > 0.65 else "yellow" if accuracy >= 0.45 else "red"
+            base_w = cfg.get("ml_weight", 0.20)
+            # Compute effective weight from accuracy
+            if window_filled < 5:
+                eff_w = base_w
+                heal_label = "WARMING"
+            elif accuracy < 0.45:
+                eff_w = 0.0
+                heal_label = "SAFETY OFF"
+            elif accuracy > 0.65:
+                eff_w = min(base_w * 1.5, 1.0)
+                heal_label = "BOOSTED"
+            else:
+                eff_w = base_w
+                heal_label = "NORMAL"
+            tbl.add_row("ml-accuracy", Text(f"{accuracy:.0%} ({window_filled}/20)", style=acc_style), "Rolling ML accuracy")
+            tbl.add_row("ml-eff-weight", Text(f"{eff_w:.2f} ({heal_label})", style=acc_style), "Dynamic ML weight (auto-heal)")
+
         return Panel(tbl, title="[bold cyan]Config[/bold cyan]")
 
     # ------------------------------------------------------------------ #

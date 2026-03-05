@@ -1,5 +1,6 @@
 import sqlite3
 import time
+from collections import deque
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Tuple
 import numpy as np
@@ -42,6 +43,10 @@ class MLSignalModel:
         self._is_anomaly: bool = False
         self._last_train_duration: float = 0.0
         self._last_predict_latency: float = 0.0
+
+        # Auto-Heal: Rolling Performance Scoreboard
+        self._recent_results: deque = deque(maxlen=20)
+        self._effective_weight_override: Optional[float] = None
 
     def _t(self, name: str) -> str:
         return f"{self._prefix}_{name}"
@@ -149,16 +154,72 @@ class MLSignalModel:
         except Exception:
             return 0.0
 
+    # -- Auto-Heal -----------------------------------------------
+
+    def record_outcome(self, prediction: float, actual_outcome: str) -> None:
+        """Record whether the ML prediction matched the actual market outcome.
+
+        Args:
+            prediction: The ML signal score at prediction time (negative=Down, positive=Up).
+            actual_outcome: The resolved outcome string ('Up' or 'Down').
+        """
+        if prediction == 0.0:
+            return  # No signal was given, skip.
+        predicted_up = prediction > 0
+        actual_up = actual_outcome == "Up"
+        self._recent_results.append({
+            "predicted_up": predicted_up,
+            "actual_up": actual_up,
+            "correct": predicted_up == actual_up,
+        })
+        acc = self.rolling_accuracy
+        correct_icon = "CORRECT" if predicted_up == actual_up else "WRONG"
+        logger.info(
+            f"ML Scoreboard: {correct_icon} "
+            f"(predicted={'Up' if predicted_up else 'Down'}, actual={actual_outcome}) "
+            f"Rolling accuracy: {acc:.0%} ({len(self._recent_results)}/20)"
+        )
+
+    @property
+    def rolling_accuracy(self) -> float:
+        """Rolling accuracy over the last 20 markets (0.0 - 1.0)."""
+        if not self._recent_results:
+            return 0.5  # No data yet, assume neutral.
+        correct = sum(1 for r in self._recent_results if r["correct"])
+        return correct / len(self._recent_results)
+
+    def effective_weight(self, base_weight: float) -> float:
+        """Dynamically adjust ML weight based on rolling accuracy.
+
+        - < 45% accuracy -> Safety Switch: weight = 0.0
+        - > 65% accuracy -> Boost: weight * 1.5 (capped at 1.0)
+        - 45-65%         -> Unchanged: base_weight
+        """
+        if len(self._recent_results) < 5:
+            return base_weight  # Not enough data to judge.
+        acc = self.rolling_accuracy
+        if acc < 0.45:
+            return 0.0
+        elif acc > 0.65:
+            return min(base_weight * 1.5, 1.0)
+        return base_weight
+
+    # -- Benchmarking --------------------------------------------
+
     def benchmark(self) -> Dict[str, Any]:
         """Return performance stats."""
-        return {
+        base_stats = {
             "train_duration_ms": self._last_train_duration * 1000,
             "predict_latency_ms": self._last_predict_latency * 1000,
             "trained_count": self._trained_count,
             "sample_count": self._sample_count,
             "warmup_threshold": self._warmup_threshold,
-            "is_warm": self._is_warm
+            "is_warm": self._is_warm,
         }
+        # Auto-Heal stats
+        base_stats["rolling_accuracy"] = self.rolling_accuracy
+        base_stats["rolling_window_filled"] = len(self._recent_results)
+        return base_stats
 
     @property
     def is_warm(self) -> bool:

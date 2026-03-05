@@ -389,6 +389,7 @@ class BTC5MinBot(BaseBot):
                     ml_signal=ml_signal,
                     is_anomaly=self.ml_model.is_anomaly,
                     anomaly_penalty=self.settings.ml_anomaly_penalty,
+                    ml_weight=self.ml_model.effective_weight(self.settings.ml_weight),
                 )
 
                 # P2: Signal confirmation debounce
@@ -1938,6 +1939,10 @@ class BTC5MinBot(BaseBot):
             self.trade_logger.end_market(
                 outcome=self._determine_outcome(),
             )
+        # Auto-Heal: Record ML prediction vs actual outcome
+        outcome_str = self._determine_outcome()
+        if outcome_str and self._last_ml_prediction != 0.0:
+            self.ml_model.record_outcome(self._last_ml_prediction, outcome_str)
         self._check_hard_loss_limit()
 
     def _rotate_market(self) -> None:

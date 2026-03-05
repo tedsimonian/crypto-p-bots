@@ -39,6 +39,7 @@ class SignalEngine:
         ml_signal: float = 0.0,
         is_anomaly: bool = False,
         anomaly_penalty: float = 0.0,
+        ml_weight: Optional[float] = None,
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
@@ -76,7 +77,7 @@ class SignalEngine:
             + self.ORDERBOOK_WEIGHT * orderbook_signal
             + self.MOMENTUM_WEIGHT * momentum_signal
             + self.ODDS_WEIGHT * market_signal
-            + (self.ML_WEIGHT * ml_signal if ml_signal != 0.0 else 0.0)
+            + ((ml_weight if ml_weight is not None else self.ML_WEIGHT) * ml_signal if ml_signal != 0.0 else 0.0)
         )
         
         # ML Anomaly dampening (dampens score by X%)

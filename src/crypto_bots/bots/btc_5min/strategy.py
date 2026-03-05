@@ -34,6 +34,7 @@ class BTC5MinStrategy:
         ml_signal: float = 0.0,
         is_anomaly: bool = False,
         anomaly_penalty: float = 0.0,
+        ml_weight: float | None = None,
     ) -> StrategyDecision:
         return self.signal_engine.evaluate(
             indicators,
@@ -43,4 +44,5 @@ class BTC5MinStrategy:
             ml_signal=ml_signal,
             is_anomaly=is_anomaly,
             anomaly_penalty=anomaly_penalty,
+            ml_weight=ml_weight,
         )
