@@ -110,6 +110,8 @@ Configured in `src/crypto_bots/core/config.py`, each feature has a `low` and `hi
 
 When an anomaly triggers, the conviction is dampened by your `--ml-anomaly-penalty`.
 
+For a full guide on how the ML model works and how to tune it, see [ML Model Strategy & Configuration Guide](docs/ml_model_explainer.md).
+
 ## Interactive Commands
 
 Type these commands while the dashboard is active:
