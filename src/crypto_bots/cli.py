@@ -298,6 +298,13 @@ def start(
     ml_spr_high: float = typer.Option(
         5.0, "--ml-spr-high", help="Spread Z-score high limit", rich_help_panel="Machine Learning"
     ),
+    ml_training_data_source: str = typer.Option(
+        "single",
+        "--ml-training-data-source",
+        envvar="ML_TRAINING_DATA_SOURCE",
+        help="Training data source: 'single' (current mode DB) or 'dual' (both paper + live). [default: single]",
+        rich_help_panel="Machine Learning",
+    ),
     take_profit_final: Optional[float] = typer.Option(
         None,
         "--take-profit-final",
@@ -415,6 +422,7 @@ def start(
         settings.ml_imb_high = ml_imb_high
         settings.ml_spr_low = ml_spr_low
         settings.ml_spr_high = ml_spr_high
+        settings.ml_training_data_source = ml_training_data_source
 
         validate_settings(settings)
     except Exception as e:

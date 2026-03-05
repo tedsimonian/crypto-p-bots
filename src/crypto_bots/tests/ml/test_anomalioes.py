@@ -22,7 +22,7 @@ def run_smoke_tests():
     thresholds = settings.ml_anomaly_thresholds
     
     model = MLSignalModel(
-        db_path=db_path,
+        db_paths=[db_path],
         bot_prefix="btc5min",
         warmup_threshold=10, # Lower for testing
         thresholds=thresholds

@@ -17,8 +17,8 @@ class MLSignalModel:
     Uses rolling retraining on the most recent market history extracted
     from the existing TradeLogger SQLite database.
     """
-    def __init__(self, db_path: str, bot_prefix: str = "btc5min", window_size: int = 500, warmup_threshold: int = 50, thresholds: Optional[Dict[str, Tuple[float, float]]] = None):
-        self.db_path = db_path
+    def __init__(self, db_paths: List[str], bot_prefix: str = "btc5min", window_size: int = 500, warmup_threshold: int = 50, thresholds: Optional[Dict[str, Tuple[float, float]]] = None):
+        self.db_paths = db_paths if isinstance(db_paths, list) else [db_paths]
         self._prefix = bot_prefix
         self._window_size = window_size
         self._warmup_threshold = warmup_threshold
@@ -54,34 +54,49 @@ class MLSignalModel:
     def retrain(self) -> bool:
         """Fetch historical mid-market ticks and resolution outcomes to retrain."""
         start_time = time.perf_counter()
-        if not Path(self.db_path).exists():
+
+        all_rows = []
+        for db_path in self.db_paths:
+            if not Path(db_path).exists():
+                continue
+            try:
+                with sqlite3.connect(db_path) as conn:
+                    conn.row_factory = sqlite3.Row
+                    cursor = conn.execute(f"""
+                        SELECT t.*, m.outcome_val FROM (
+                            SELECT *, ROW_NUMBER() OVER (PARTITION BY market_id ORDER BY ABS(seconds_remaining - 150)) as rn
+                            FROM {self._t("ticks")}
+                        ) t
+                        JOIN (
+                            SELECT id, CASE WHEN outcome = 'Up' THEN 1 ELSE 0 END as outcome_val
+                            FROM {self._t("markets")}
+                            WHERE outcome IS NOT NULL
+                        ) m ON t.market_id = m.id
+                        WHERE t.rn = 1
+                        ORDER BY t.timestamp DESC
+                        LIMIT ?
+                    """, (self._window_size,))
+                    all_rows.extend(cursor.fetchall())
+            except Exception as exc:
+                logger.warning(f"ML: Could not read from {db_path}: {exc}")
+                continue
+
+        # Deduplicate by market_id (prefer the most recent entry)
+        seen_markets = set()
+        rows = []
+        for r in sorted(all_rows, key=lambda r: r["timestamp"], reverse=True):
+            mid = r["market_id"]
+            if mid not in seen_markets:
+                seen_markets.add(mid)
+                rows.append(r)
+            if len(rows) >= self._window_size:
+                break
+
+        self._sample_count = len(rows)
+        if len(rows) < self._warmup_threshold:
             return False
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                conn.row_factory = sqlite3.Row
-                # Select one "stable" mid-market tick (~150s remaining) for each resolved market
-                # This ensures we train on data that reflects the "typical" state used for prediction.
-                cursor = conn.execute(f"""
-                    SELECT t.*, m.outcome_val FROM (
-                        SELECT *, ROW_NUMBER() OVER (PARTITION BY market_id ORDER BY ABS(seconds_remaining - 150)) as rn
-                        FROM {self._t("ticks")}
-                    ) t
-                    JOIN (
-                        SELECT id, CASE WHEN outcome = 'Up' THEN 1 ELSE 0 END as outcome_val
-                        FROM {self._t("markets")}
-                        WHERE outcome IS NOT NULL
-                    ) m ON t.market_id = m.id
-                    WHERE t.rn = 1
-                    ORDER BY t.timestamp DESC
-                    LIMIT ?
-                """, (self._window_size,))
-                rows = cursor.fetchall()
-
-            self._sample_count = len(rows)
-            if len(rows) < self._warmup_threshold:
-                return False
-
             X = np.array([[
                 r["ob_imbalance"], r["pressure_ratio"], r["ob_spread"],
                 r["btc_rsi"], r["btc_roc"], r["up_price"] - 0.5
@@ -107,7 +122,8 @@ class MLSignalModel:
             self._stds = np.maximum(raw_stds, floors)
             
             self._last_train_duration = time.perf_counter() - start_time
-            logger.info(f"ML: Retrained on {len(rows)} markets in {self._last_train_duration:.3f}s")
+            sources = ", ".join(self.db_paths)
+            logger.info(f"ML: Retrained on {len(rows)} markets in {self._last_train_duration:.3f}s (sources: {sources})")
             return True
         except Exception as exc:
             logger.error(f"ML: Retrain failed: {exc}")

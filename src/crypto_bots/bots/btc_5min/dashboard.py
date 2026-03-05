@@ -712,6 +712,9 @@ class BotDashboard:
             tbl.add_row("ml-imb-gate", Text(f"({cfg.get('ml_imb_low', -6.0)}, {cfg.get('ml_imb_high', 6.0)})"), "Imbalance Z-score gate")
             tbl.add_row("ml-spr-gate", Text(f"({cfg.get('ml_spr_low', -20.0)}, {cfg.get('ml_spr_high', 5.0)})"), "Spread Z-score gate")
             tbl.add_row("ml-window", Text(str(cfg.get("ml_window_size", 500))), "Lookback for rolling retrain")
+            data_src = cfg.get("ml_training_data_source", "single")
+            src_style = "cyan" if data_src == "dual" else "dim"
+            tbl.add_row("ml-data-source", Text(data_src.upper(), style=src_style), "Training data: single DB or dual (paper+live)")
             
             # Benchmarking metrics
             train_ms = ml_stats.get("train_duration_ms", 0)

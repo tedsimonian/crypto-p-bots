@@ -44,6 +44,7 @@ class Settings:
     ml_imb_high: float = 6.0
     ml_spr_low: float = -20.0
     ml_spr_high: float = 5.0
+    ml_training_data_source: str = "single"  # "single" or "dual"
 
     @property
     def ml_anomaly_thresholds(self) -> Dict[str, Tuple[float, float]]:

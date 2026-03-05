@@ -61,12 +61,15 @@ class BTC5MinBot(BaseBot):
         self.event_bus: EventBus | None = None
         
         # Machine Learning
-        # We use the same DB file as TradeLogger for training data
+        # Build training data sources based on --ml-training-data-source
+        primary_db = f"trade_logs/{'trades_paper.db' if self.settings.paper_mode else 'trades_live.db'}"
+        if self.settings.ml_training_data_source == "dual":
+            db_paths = ["trade_logs/trades_paper.db", "trade_logs/trades_live.db"]
+        else:
+            db_paths = [primary_db]
         self.market_logger = None # Explicit logger no longer needed
-        db_name = "trades_paper.db" if self.settings.paper_mode else "trades_live.db"
-        db_path = f"trade_logs/{db_name}"
         self.ml_model = MLSignalModel(
-            db_path=db_path, 
+            db_paths=db_paths, 
             bot_prefix="btc5min",
             window_size=self.settings.ml_window_size,
             warmup_threshold=self.settings.ml_warmup,
