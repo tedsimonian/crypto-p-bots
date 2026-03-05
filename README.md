@@ -83,6 +83,32 @@ uv run crypto-bot start btc-5min --amount 5 --max-position 25
 | `--take-profit-partial` | | % of position to sell at level 1 when level 2 is set (default: 50) |
 | `--trailing-take-profit` | | At the final TP level, trail peak profit and sell on X% pullback |
 | `--tp-cooldown` | | Seconds to wait before re-entering the same direction after a take-profit exit (default: 0) |
+| **Machine Learning** | | |
+| `--ml` / `--no-ml` | | Enable ML-assisted signal filtering (default: on) |
+| `--ml-weight` | | Influence of ML signal, 0.0-1.0 (default: 0.20) |
+| `--ml-warmup` | | Number of markets needed before ML is active (default: 50 but recommend setting to much higher > 200) |
+| `--ml-anomaly-penalty`| | Signal dampening during ML anomalies, 0.0-1.0 (default: 0.50) |
+| `--ml-window` | | Rolling training lookback window size (default: 500) |
+| `--ml-imb-low` | | Imbalance Z-score low limit (default: -6.0) |
+| `--ml-imb-high` | | Imbalance Z-score high limit (default: 6.0) |
+| `--ml-spr-low` | | Spread Z-score low limit (default: -20.0) |
+| `--ml-spr-high` | | Spread Z-score high limit (default: 5.0) |
+
+The bot includes a logistic regression model that retrains every time a market resolves. It uses features like orderbook imbalance, pressure ratio, spread, RSI, and ROC to predict the probability of an "UP" resolution.
+
+### Training & Persistence
+- **Auto-Retrain**: The model retrains automatically when a new market is discovered if enough data is available.
+- **Persistence**: The model reads its history from `trade_logs/trades_paper.db` (or live). It effectively "remembers" its entire history immediately on startup; no pre-trained model file is required.
+- **Warm-up**: Controlled by `--ml-warmup`. The model stays inactive until it has enough resolved markets to train on.
+
+### Granular Anomaly Control
+To prevent trading during unrecognized market regimes, the bot uses a Z-score anomaly detector. Anomalies are **bi-directional by magnitude**, meaning the bot flags both extreme "bad" conditions (high spread) and extreme "good" conditions that deviate too far from the training mean.
+
+Configured in `src/crypto_bots/core/config.py`, each feature has a `low` and `high` Z-score limit.
+- **Spread**: Limits are `(-20.0, 5.0)`. This ignores "zero spreads" (low Z) but flags extreme illiquidity (high Z).
+- **Imbalance**: Limits are `(-6.0, 6.0)`. Flags extreme buying or selling pressure that hasn't been seen before.
+
+When an anomaly triggers, the conviction is dampened by your `--ml-anomaly-penalty`.
 
 ## Interactive Commands
 

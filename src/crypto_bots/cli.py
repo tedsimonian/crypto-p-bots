@@ -250,6 +250,54 @@ def start(
         ),
         rich_help_panel="Take Profit",
     ),
+    # ── Machine Learning ─────────────────────────────────────────────
+    ml: bool = typer.Option(
+        True,
+        "--ml/--no-ml",
+        envvar="ML_ENABLED",
+        help="Enable ML-assisted signal filtering. [default: on]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_weight: float = typer.Option(
+        0.20,
+        "--ml-weight",
+        envvar="ML_WEIGHT",
+        help="Influence of ML signal (blended with others). [default: 0.20]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_window: int = typer.Option(
+        500,
+        "--ml-window",
+        envvar="ML_WINDOW_SIZE",
+        help="Number of markets to use for rolling retrain. [default: 500]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_warmup: int = typer.Option(
+        200,
+        "--ml-warmup",
+        envvar="ML_WARMUP",
+        help="Minimum markets needed before ML is active. [default: 200]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_anomaly_penalty: float = typer.Option(
+        0.50,
+        "--ml-anomaly-penalty",
+        envvar="ML_ANOMALY_PENALTY",
+        help="Signal dampening factor during ML anomalies (0.0=none, 1.0=full block). [default: 0.50]",
+        rich_help_panel="Machine Learning",
+    ),
+    ml_imb_low: float = typer.Option(
+        -6.0, "--ml-imb-low", help="Imbalance Z-score low limit", rich_help_panel="Machine Learning"
+    ),
+    ml_imb_high: float = typer.Option(
+        6.0, "--ml-imb-high", help="Imbalance Z-score high limit", rich_help_panel="Machine Learning"
+    ),
+    ml_spr_low: float = typer.Option(
+        -20.0, "--ml-spr-low", help="Spread Z-score low limit", rich_help_panel="Machine Learning"
+    ),
+    ml_spr_high: float = typer.Option(
+        5.0, "--ml-spr-high", help="Spread Z-score high limit", rich_help_panel="Machine Learning"
+    ),
     take_profit_final: Optional[float] = typer.Option(
         None,
         "--take-profit-final",
@@ -356,9 +404,18 @@ def start(
     settings = Settings(**kwargs)
     console = BotConsole(verbose=settings.verbose)
     setup_logging(settings.verbose, console=console.console, bot_console=console)
-
-    # Validate settings
     try:
+        # Machine Learning
+        settings.ml_enabled = ml
+        settings.ml_weight = ml_weight
+        settings.ml_window_size = ml_window
+        settings.ml_warmup = ml_warmup
+        settings.ml_anomaly_penalty = ml_anomaly_penalty
+        settings.ml_imb_low = ml_imb_low
+        settings.ml_imb_high = ml_imb_high
+        settings.ml_spr_low = ml_spr_low
+        settings.ml_spr_high = ml_spr_high
+
         validate_settings(settings)
     except Exception as e:
         console.error(f"Configuration error: {e}")

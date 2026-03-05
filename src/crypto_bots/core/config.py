@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Dict, Tuple
 
 from dotenv import load_dotenv
 from crypto_bots.core.constants import CLOB_HOST, GAMMA_HOST
@@ -31,6 +31,30 @@ class Settings:
     heartbeat_interval: float = 5.0
     poll_interval: float = 10.0
     max_position_per_market: float = 5.0
+
+    # Machine Learning parameters
+    ml_enabled: bool = True
+    ml_weight: float = 0.20
+    ml_window_size: int = 500
+    ml_warmup: int = 50
+    ml_anomaly_penalty: float = 0.50  # 0.0-1.0: dampening factor during anomalies
+    
+    # Granular Anomaly Control
+    ml_imb_low: float = -6.0
+    ml_imb_high: float = 6.0
+    ml_spr_low: float = -20.0
+    ml_spr_high: float = 5.0
+
+    @property
+    def ml_anomaly_thresholds(self) -> Dict[str, Tuple[float, float]]:
+        return {
+            "imbalance": (self.ml_imb_low, self.ml_imb_high),
+            "pressure": (-5.0, 15.0), # ignore high pressure
+            "spread": (self.ml_spr_low, self.ml_spr_high), # ignore low spread
+            "rsi": (-5.0, 5.0),
+            "roc": (-5.0, 5.0),
+            "odds_diff": (-5.0, 5.0),
+        }
 
     # Trailing stop parameters (percentage, e.g. 10.0 = 10%)
     # None means disabled.

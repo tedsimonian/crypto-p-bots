@@ -23,6 +23,7 @@ class SignalEngine:
     ORDERBOOK_WEIGHT: float = 0.25
     MOMENTUM_WEIGHT: float = 0.20
     ODDS_WEIGHT: float = 0.15
+    ML_WEIGHT: float = 0.20
     DECISION_THRESHOLD: float = 0.20
 
     def __init__(self, console: BotConsole, min_edge: float = 0.10):
@@ -35,6 +36,9 @@ class SignalEngine:
         orderbook_metrics: dict[str, float],
         market_odds: dict[str, float],
         time_remaining_seconds: int = 300,
+        ml_signal: float = 0.0,
+        is_anomaly: bool = False,
+        anomaly_penalty: float = 0.0,
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
@@ -72,7 +76,14 @@ class SignalEngine:
             + self.ORDERBOOK_WEIGHT * orderbook_signal
             + self.MOMENTUM_WEIGHT * momentum_signal
             + self.ODDS_WEIGHT * market_signal
+            + (self.ML_WEIGHT * ml_signal if ml_signal != 0.0 else 0.0)
         )
+        
+        # ML Anomaly dampening (dampens score by X%)
+        if is_anomaly:
+            penalty_factor = 1.0 - max(0.0, min(1.0, anomaly_penalty))
+            combined_score *= penalty_factor
+            
         combined_score = self._clamp(combined_score)
 
         # Position-based dampening: when BTC is far from beat, token
@@ -175,12 +186,19 @@ class SignalEngine:
                 confidence=abs(market_signal),
                 timestamp=timestamp,
             ),
+            Signal(
+                name="ml_prediction",
+                value=ml_signal,
+                confidence=abs(ml_signal),
+                timestamp=timestamp,
+            ),
         ]
 
         momentum_gate_note = " [MOMENTUM BLOCKED]" if momentum_blocked else ""
+        anomaly_note = f" [bold red](ML ANOMALY: {anomaly_penalty:.0%} PENALTY)[/]" if is_anomaly else ""
         reason = (
             f"{value_note}. {orderbook_note}. {momentum_note}. "
-            f"{market_note}. {phase_note}.{momentum_gate_note} "
+            f"{market_note}. {phase_note}.{momentum_gate_note}{anomaly_note} "
             f"Score {combined_score:+.2f} vs threshold {effective_threshold:.2f}, "
             f"action is {action}."
         )

@@ -170,6 +170,7 @@ class DynamicStatusLine:
                 "orderbook_imbalance": "Book",
                 "momentum_confirm": "Trend",
                 "market_odds_edge": "Odds",
+                "ml_prediction": "ML",
             }
             for i, sig in enumerate(signals):
                 if i > 0:
@@ -179,11 +180,16 @@ class DynamicStatusLine:
                 val = sig.get("value", 0.0)
                 conf = sig.get("confidence", 0.0)
                 v_style = "green" if val > 0.1 else "red" if val < -0.1 else "yellow"
+                if raw_name == "ml_prediction":
+                    v_style = "bold magenta"
                 c_style = "green" if conf >= 0.6 else "yellow" if conf >= 0.3 else "red"
                 # Fixed-width: 5-char label + 6-char value + 6-char confidence = 17 per signal
                 text.append(f"{label:<5s} ", style="dim")
                 text.append(f"{val:+.2f}", style=v_style)
                 text.append(f" ({conf:>3.0%})", style=c_style)
+            
+            if s.get("is_anomaly"):
+                text.append(" [bold red](ANOMALY)[/]", style="bold red")
         else:
             text.append("Signals: waiting for data\u2026", style="dim")
 
@@ -297,6 +303,9 @@ class DynamicStatusLine:
                 orderbook_metrics=orderbook_metrics,
                 market_odds=market_odds,
                 time_remaining_seconds=time_remaining,
+                ml_signal=s.get("last_ml_prediction", 0.0),
+                is_anomaly=s.get("is_anomaly", False),
+                anomaly_penalty=s.get("config", {}).get("ml_anomaly_penalty", 0.0),
             )
             return [
                 {"name": sig.name, "value": sig.value, "confidence": sig.confidence}
@@ -678,6 +687,39 @@ class BotDashboard:
         tbl.add_row("hold-exit-loss", Text(f"{cfg.get('hold_exit_loss_pct', 12):.1f}%"), "Exit HOLD positions losing X%")
         tbl.add_row("hold-exit-time", Text(f"{cfg.get('hold_exit_time_threshold', 120)}s"), "Exit HOLD with <Ns left + any loss")
         tbl.add_row("poll", Text(f"{cfg.get('poll_interval', 10):.1f}s"), "Seconds between market checks")
+
+        # ── Machine Learning ─────────────────────────────────────────────
+        _section("Machine Learning")
+        ml_enabled = cfg.get("ml_enabled", True)
+        ml_stats = state.get("ml_stats", {})
+        
+        status_text = Text("OFF", style="dim")
+        if ml_enabled:
+            is_warm = ml_stats.get("is_warm", False)
+            if is_warm:
+                status_text = Text(f"ACTIVE (Trained {ml_stats.get('trained_count', 0)})", style="bold green")
+            else:
+                progress = ml_stats.get("sample_count", 0)
+                warmup = ml_stats.get("warmup_threshold", 200)
+                pct = (progress / warmup * 100) if warmup > 0 else 0
+                status_text = Text(f"WARMING UP ({pct:.0f}% - {progress}/{warmup})", style="bold yellow")
+        
+        tbl.add_row("ml-status", status_text, "Current model training status")
+        if ml_enabled:
+            penalty = cfg.get("ml_anomaly_penalty", 0.50)
+            tbl.add_row("ml-weight", Text(f"{cfg.get('ml_weight', 0.20):.2f}"), "Blending factor for ML signals")
+            tbl.add_row("ml-anomaly-pen", Text(f"{penalty:.0%}"), "Signal dampening during anomalies")
+            tbl.add_row("ml-imb-gate", Text(f"({cfg.get('ml_imb_low', -6.0)}, {cfg.get('ml_imb_high', 6.0)})"), "Imbalance Z-score gate")
+            tbl.add_row("ml-spr-gate", Text(f"({cfg.get('ml_spr_low', -20.0)}, {cfg.get('ml_spr_high', 5.0)})"), "Spread Z-score gate")
+            tbl.add_row("ml-window", Text(str(cfg.get("ml_window_size", 500))), "Lookback for rolling retrain")
+            
+            # Benchmarking metrics
+            train_ms = ml_stats.get("train_duration_ms", 0)
+            pred_ms = ml_stats.get("predict_latency_ms", 0)
+            latency_style = "green" if pred_ms < 50 else "yellow" if pred_ms < 150 else "red"
+            
+            tbl.add_row("ml-train-sp", Text(f"{train_ms:.0f}ms", style="dim"), "Time taken for last retrain")
+            tbl.add_row("ml-latency", Text(f"{pred_ms:.1f}ms", style=latency_style), "Speed of prediction on each tick")
 
         return Panel(tbl, title="[bold cyan]Config[/bold cyan]")
 

@@ -31,6 +31,7 @@ from crypto_bots.core.rate_limiter import ORDER_LIMITER
 from crypto_bots.analysis.trade_logger import TradeLogger
 from crypto_bots.core.console import format_usd
 from crypto_bots.core.events import EventBus, PriceEvent
+from crypto_bots.analysis.ml_model import MLSignalModel
 
 if TYPE_CHECKING:
     from crypto_bots.core.config import Settings
@@ -58,6 +59,21 @@ class BTC5MinBot(BaseBot):
 
         # Event-driven architecture
         self.event_bus: EventBus | None = None
+        
+        # Machine Learning
+        # We use the same DB file as TradeLogger for training data
+        self.market_logger = None # Explicit logger no longer needed
+        db_name = "trades_paper.db" if self.settings.paper_mode else "trades_live.db"
+        db_path = f"trade_logs/{db_name}"
+        self.ml_model = MLSignalModel(
+            db_path=db_path, 
+            bot_prefix="btc5min",
+            window_size=self.settings.ml_window_size,
+            warmup_threshold=self.settings.ml_warmup,
+            thresholds=self.settings.ml_anomaly_thresholds
+        )
+        self._last_ml_prediction: float = 0.0
+        self._mid_market_record = None # No longer needed for explicit logging
         self._last_periodic_check: float = 0.0  # monotonic ts for periodic tasks
         self._last_dashboard_rebuild: float = 0.0  # monotonic ts for dashboard state rebuilds
 
@@ -197,6 +213,10 @@ class BTC5MinBot(BaseBot):
             close_all_positions=self._cmd_close_all_positions,
             request_shutdown=lambda: self._shutdown_event.set(),
         )
+
+        # Initial ML retrain to use existing history immediately
+        self.ml_model.retrain()
+
         self.command_input.start()
 
     def run_loop(self) -> None:
@@ -349,12 +369,26 @@ class BTC5MinBot(BaseBot):
 
                 self._last_indicators = indicators
 
+                # Get ML prediction if model is warm
+                ml_signal = self.ml_model.predict({
+                    "imbalance": self.last_orderbook_metrics.get("imbalance", 0.5),
+                    "pressure_ratio": self.last_orderbook_metrics.get("pressure_ratio", 1.0),
+                    "spread": self.last_orderbook_metrics.get("ob_spread", 0.0),
+                    "rsi_14": indicators.get("rsi_14", 50.0),
+                    "roc_5": indicators.get("roc_5", 0.0),
+                    "odds_diff": self.last_market_odds.get("up_probability", 0.5) - 0.5
+                })
+                self._last_ml_prediction = ml_signal
+
                 # P5: Pass time_remaining to strategy for mean reversion signal
                 raw_decision = self.strategy.evaluate(
                     indicators=indicators,
                     orderbook_metrics=self.last_orderbook_metrics,
                     market_odds=self.last_market_odds,
                     time_remaining_seconds=seconds_remaining,
+                    ml_signal=ml_signal,
+                    is_anomaly=self.ml_model.is_anomaly,
+                    anomaly_penalty=self.settings.ml_anomaly_penalty,
                 )
 
                 # P2: Signal confirmation debounce
@@ -1947,6 +1981,12 @@ class BTC5MinBot(BaseBot):
             "ask_depth": 0.0,
             "pressure_ratio": 1.0,
         }
+        self._last_ml_prediction = 0.0
+        self._mid_market_record = None
+
+        # Trigger ML model retrain between markets
+        self.ml_model.retrain()
+        
         # Clear closed positions from previous market
         if isinstance(self.execution_engine, PaperTradingEngine):
             self.execution_engine.clear_closed_positions()
@@ -2058,7 +2098,6 @@ class BTC5MinBot(BaseBot):
                     self.console.loss(
                         f"Market resolved {outcome.upper()} — estimated PnL: ${total_pnl:.2f}"
                     )
-            else:
                 self.console.info(
                     f"Market resolved {outcome.upper()} — no open positions"
                 )
@@ -2300,6 +2339,24 @@ class BTC5MinBot(BaseBot):
                 h_style,
             ))
 
+        # ML Model status in analysis
+        ml_bench = self.ml_model.benchmark()
+        if self.settings.ml_enabled:
+            if ml_bench["is_warm"]:
+                status = f"Trained {ml_bench['trained_count']}"
+            else:
+                prog = ml_bench["sample_count"]
+                warm = ml_bench["warmup_threshold"]
+                pct = (prog / warm * 100) if warm > 0 else 0
+                status = f"WARMING UP ({pct:.0f}% - {prog}/{warm})"
+            
+            perf = f"{ml_bench['train_duration_ms']:.0f}ms / {ml_bench['predict_latency_ms']:.1f}ms"
+            analysis_entries.append((
+                "ML Model",
+                f"{status}  \u2502  {perf}",
+                "bold magenta" if ml_bench["is_warm"] else "yellow",
+            ))
+
         return {
             "market_name": market_name,
             "market_end_time": market_end_time,
@@ -2352,7 +2409,14 @@ class BTC5MinBot(BaseBot):
                 "tp_cooldown_seconds": self.settings.tp_cooldown_seconds,
                 "profit_reinvest_pct": self.settings.profit_reinvest_pct,
                 "max_order_failures": self.settings.max_order_failures,
+                "ml_enabled": self.settings.ml_enabled,
+                "ml_weight": self.settings.ml_weight,
+                "ml_window_size": self.settings.ml_window_size,
+                "ml_warmup": self.settings.ml_warmup,
             },
+            "ml_stats": self.ml_model.benchmark(),
+            "last_ml_prediction": self._last_ml_prediction,
+            "is_anomaly": self.ml_model.is_anomaly,
             "command_input": self.command_input,
         }
 
