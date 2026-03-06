@@ -5,12 +5,16 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+from crypto_bots.core.models import VolatilityContext, VolatilityRegime
+
 import pandas as pd
 import pandas_ta as ta  # noqa: F401 – registers .ta accessor on DataFrames
 
 if TYPE_CHECKING:
     from crypto_bots.core.console import BotConsole
     from crypto_bots.core.models import CandleData
+    from collections import deque
+    from crypto_bots.core.config import Settings
 
 # Minimum closed candles required (longest indicator: EMA-21 needs ≥21 rows).
 MIN_CANDLES = 21
@@ -148,4 +152,155 @@ class IndicatorEngine:
 
         self.last_momentum_note = (
             f"Bitcoin momentum: {direction} (RSI {rsi:.0f}, price {position} average)"
+        )
+
+
+# ====================================================================== #
+# Volatility engine (raw math — no pandas)                               #
+# ====================================================================== #
+
+
+class VolatilityEngine:
+    """Computes realized volatility and classifies regimes from tick data.
+
+    All calculations use raw ``math`` operations — no pandas — so this is
+    safe for the hot path without adding import/GC overhead.
+    """
+
+    # Minimum data points needed for a meaningful vol estimate.
+    _MIN_POINTS = 5
+
+    # ------------------------------------------------------------------ #
+    # Core computation                                                    #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def compute_realized_vol(
+        price_history: deque[tuple[float, float]],
+        lookback_seconds: float,
+    ) -> float:
+        """Standard deviation of log returns over *lookback_seconds*.
+
+        Args:
+            price_history: ``(timestamp, price)`` tuples, newest last.
+            lookback_seconds: Window size in seconds.
+
+        Returns:
+            Population std-dev of log returns, or ``0.0`` when data is
+            insufficient (fewer than ``_MIN_POINTS`` prices in window).
+        """
+        if len(price_history) < 2:
+            return 0.0
+
+        now = price_history[-1][0]
+        cutoff = now - lookback_seconds
+
+        # Collect prices within the lookback window.
+        prices: list[float] = [
+            p for ts, p in price_history if ts >= cutoff and p > 0.0
+        ]
+
+        if len(prices) < VolatilityEngine._MIN_POINTS:
+            return 0.0
+
+        # Log returns: log(P_t / P_{t-1})
+        log_returns: list[float] = [
+            math.log(prices[i] / prices[i - 1])
+            for i in range(1, len(prices))
+            if prices[i - 1] > 0.0
+        ]
+
+        if len(log_returns) < 2:
+            return 0.0
+
+        # Population standard deviation (manual).
+        n = len(log_returns)
+        mean = sum(log_returns) / n
+        variance = sum((r - mean) ** 2 for r in log_returns) / n
+        return math.sqrt(variance)
+
+    # ------------------------------------------------------------------ #
+    # Regime classification                                               #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def classify_regime(
+        vol_60s: float,
+        vol_300s: float,
+        settings: Settings,
+    ) -> VolatilityRegime:
+        """Compare realised vol against *settings* thresholds.
+
+        Uses the **higher** of the two time-scales so that a sudden
+        short-term spike is never ignored.
+        """
+        vol = max(vol_60s, vol_300s)
+
+        if vol >= settings.vol_high_threshold:
+            return VolatilityRegime.HIGH
+        if vol <= settings.vol_low_threshold:
+            return VolatilityRegime.LOW
+        return VolatilityRegime.NORMAL
+
+    # ------------------------------------------------------------------ #
+    # Scale factors                                                       #
+    # ------------------------------------------------------------------ #
+
+    _DAMPENING_SCALE: dict[VolatilityRegime, float] = {
+        VolatilityRegime.LOW: 1.0,
+        VolatilityRegime.NORMAL: 1.5,
+        VolatilityRegime.HIGH: 2.5,
+    }
+
+    _MOMENTUM_GATE_SCALE: dict[VolatilityRegime, float] = {
+        VolatilityRegime.LOW: 1.0,
+        VolatilityRegime.NORMAL: 2.0,
+        VolatilityRegime.HIGH: 3.0,
+    }
+
+    @staticmethod
+    def compute_dampening_scale(regime: VolatilityRegime) -> float:
+        """Return RSI dampening scale: LOW=1.0, NORMAL=1.5, HIGH=2.5."""
+        return VolatilityEngine._DAMPENING_SCALE[regime]
+
+    @staticmethod
+    def compute_momentum_gate_scale(regime: VolatilityRegime) -> float:
+        """Return momentum gate scale: LOW=1.0, NORMAL=2.0, HIGH=3.0."""
+        return VolatilityEngine._MOMENTUM_GATE_SCALE[regime]
+
+    # ------------------------------------------------------------------ #
+    # All-in-one builder                                                  #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def build_context(
+        price_history: deque[tuple[float, float]],
+        settings: Settings,
+    ) -> VolatilityContext:
+        """Compute vols, classify regime, and return a frozen context.
+
+        Edge cases:
+        - Empty deque  → NORMAL regime, vol = 0.0
+        - < 5 points   → NORMAL regime, vol = 0.0
+        """
+        if len(price_history) < VolatilityEngine._MIN_POINTS:
+            regime = VolatilityRegime.NORMAL
+            return VolatilityContext(
+                regime=regime,
+                realized_vol_60s=0.0,
+                realized_vol_300s=0.0,
+                dampening_scale=VolatilityEngine.compute_dampening_scale(regime),
+                momentum_gate_scale=VolatilityEngine.compute_momentum_gate_scale(regime),
+            )
+
+        vol_60 = VolatilityEngine.compute_realized_vol(price_history, 60.0)
+        vol_300 = VolatilityEngine.compute_realized_vol(price_history, 300.0)
+
+        regime = VolatilityEngine.classify_regime(vol_60, vol_300, settings)
+        return VolatilityContext(
+            regime=regime,
+            realized_vol_60s=vol_60,
+            realized_vol_300s=vol_300,
+            dampening_scale=VolatilityEngine.compute_dampening_scale(regime),
+            momentum_gate_scale=VolatilityEngine.compute_momentum_gate_scale(regime),
         )
