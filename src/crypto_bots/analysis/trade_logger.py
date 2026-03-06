@@ -35,6 +35,7 @@ class TradeLogger:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._create_tables()
+        self._migrate_tables()
         self._session_id: Optional[int] = None
         self._current_market_id: Optional[int] = None
         self._last_tick_id: Optional[int] = None
@@ -168,6 +169,36 @@ class TradeLogger:
             );
             """
         )
+
+    def _migrate_tables(self) -> None:
+        """Add missing columns to existing tables (forward-only schema migration).
+
+        ``CREATE TABLE IF NOT EXISTS`` silently skips tables that already exist,
+        so columns added after initial creation are never picked up.  This method
+        introspects every table and issues ``ALTER TABLE ADD COLUMN`` for anything
+        the code expects but the database doesn't have yet.
+        """
+        # Map of table suffix → [(column_name, column_type_and_default)].
+        # Extend this list whenever new columns are added to a CREATE TABLE above.
+        _expected: dict[str, list[tuple[str, str]]] = {
+            "ticks": [
+                ("realized_vol_60s", "REAL"),
+                ("realized_vol_300s", "REAL"),
+                ("vol_regime", "TEXT"),
+            ],
+        }
+        for suffix, columns in _expected.items():
+            table = self._t(suffix)
+            existing = {
+                row[1]
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_type in columns:
+                if col_name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}"
+                    )
+        self._conn.commit()
 
     # ------------------------------------------------------------------
     # Session lifecycle

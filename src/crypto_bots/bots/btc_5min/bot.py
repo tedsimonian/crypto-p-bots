@@ -120,6 +120,11 @@ class BTC5MinBot(BaseBot):
         self._signal_confirming_from: str = "NEUTRAL"
         self._vol_context: VolatilityContext | None = None
 
+        # Circuit breaker: detect persistent errors that will never self-resolve
+        self._consecutive_error_count: int = 0
+        self._last_error_str: str = ""
+        self._error_backoff: float = 0.0  # seconds to sleep before next iteration
+
     def setup(self) -> None:
         # Check internet connectivity before proceeding
         self._check_internet_connectivity()
@@ -437,13 +442,60 @@ class BTC5MinBot(BaseBot):
                     self._maybe_place_trade(self.current_market, self.last_decision)
 
                 self._update_dashboard(live)
+
+                # Successful iteration — reset circuit breaker
+                if self._consecutive_error_count > 0:
+                    self._consecutive_error_count = 0
+                    self._last_error_str = ""
+                    self._error_backoff = 0.0
             except Exception as exc:
-                self.console.warning(f"Trading loop error (will retry): {exc}")
+                err_msg = str(exc)
+                if err_msg == self._last_error_str:
+                    self._consecutive_error_count += 1
+                else:
+                    self._consecutive_error_count = 1
+                    self._last_error_str = err_msg
+                    self._error_backoff = 0.0
+
+                # Persistent non-transient errors (schema, import, logic)
+                # will never self-resolve — shut down after a few retries.
+                _fatal_hints = ("has no column", "no such table", "no such column",
+                                "ImportError", "SyntaxError", "TypeError")
+                _is_fatal = any(h in err_msg for h in _fatal_hints)
+
+                if _is_fatal and self._consecutive_error_count >= 3:
+                    self.console.error(
+                        f"Fatal error repeated {self._consecutive_error_count}x, "
+                        f"shutting down: {exc}"
+                    )
+                    self._shutdown_event.set()
+                    return
+
+                if self._consecutive_error_count >= 20:
+                    self.console.error(
+                        f"Error repeated {self._consecutive_error_count}x, "
+                        f"shutting down: {exc}"
+                    )
+                    self._shutdown_event.set()
+                    return
+
+                # Exponential backoff: 1s, 2s, 4s, … capped at 30s
+                if self._consecutive_error_count > 1:
+                    self._error_backoff = min(
+                        2 ** (self._consecutive_error_count - 1), 30.0
+                    )
+                    self.console.warning(
+                        f"Trading loop error ({self._consecutive_error_count}x, "
+                        f"backoff {self._error_backoff:.0f}s): {exc}"
+                    )
+                    time.sleep(self._error_backoff)
+                else:
+                    self.console.warning(f"Trading loop error (will retry): {exc}")
+
                 try:
                     self._update_dashboard(live)
                 except Exception:
                     pass  # dashboard render failed too, skip this frame
-
     def _run_periodic_tasks(self, live: Live, now: float) -> None:
         """Run time-based periodic tasks that don't need every event.
 

@@ -1,6 +1,33 @@
 # CHANGELOG
 
 
+## v0.1.1 (2026-03-06)
+
+### Bug Fixes
+
+- **logger**: Add forward-only schema migration for existing SQLite databases
+
+  `CREATE TABLE IF NOT EXISTS` silently skips tables that already exist, so columns
+  added after initial creation (e.g. `realized_vol_60s`, `realized_vol_300s`,
+  `vol_regime`) were never picked up by the live database. This caused an infinite
+  crash loop: `table btc5min_ticks has no column named realized_vol_60s`.
+
+  Add `_migrate_tables()` that runs on every `TradeLogger` init — introspects each
+  table with `PRAGMA table_info`, diffs against the expected schema, and issues
+  `ALTER TABLE ADD COLUMN` for any missing columns. Preserves all existing data.
+
+- **bot**: Add circuit breaker to trading loop error handler
+
+  The trading loop's bare `except Exception` caught all errors and retried
+  immediately with no backoff, no retry counter, and no escalation. For
+  non-transient errors (schema mismatch, import failures) this created an
+  infinite retry loop spamming logs every ~1 second.
+
+  Add consecutive error tracking, exponential backoff (1s → 30s cap), fatal
+  error detection (schema/import/syntax errors shut down after 3 repeats),
+  and a generic cap (any error repeated 20x triggers graceful shutdown).
+  Successful iterations reset all counters.
+
 ## v0.1.0 (2026-03-06)
 
 ### Bug Fixes
