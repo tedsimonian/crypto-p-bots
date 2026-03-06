@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from ..core.console import BotConsole
-from ..core.models import Signal, StrategyDecision
+from ..core.models import Signal, StrategyDecision, VolatilityContext, VolatilityRegime
 
 
 class SignalEngine:
@@ -35,6 +35,8 @@ class SignalEngine:
         orderbook_metrics: dict[str, float],
         market_odds: dict[str, float],
         time_remaining_seconds: int = 300,
+        *,
+        vol_context: VolatilityContext | None = None,
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
@@ -48,7 +50,7 @@ class SignalEngine:
 
         # Confirmation gate: momentum (retooled — confirms value direction)
         momentum_signal, momentum_note = self._momentum_confirmation(
-            indicators, market_odds
+            indicators, market_odds, vol_context
         )
 
         # Independent probability estimate from BTC position (RSI-like
@@ -66,29 +68,44 @@ class SignalEngine:
         # Phase-based entry gating
         phase, phase_note = self._entry_phase(market_odds, time_remaining_seconds)
 
-        # Weighted combination
-        combined_score = (
-            self.VALUE_WEIGHT * value_signal
-            + self.ORDERBOOK_WEIGHT * orderbook_signal
-            + self.MOMENTUM_WEIGHT * momentum_signal
-            + self.ODDS_WEIGHT * market_signal
-        )
+        # Weighted combination (adjust by volatility regime)
+        if vol_context and vol_context.regime == VolatilityRegime.HIGH:
+            # HIGH volatility: reduce value, increase orderbook weight
+            combined_score = (
+                0.30 * value_signal
+                + 0.35 * orderbook_signal
+                + self.MOMENTUM_WEIGHT * momentum_signal
+                + self.ODDS_WEIGHT * market_signal
+            )
+        else:
+            # NORMAL/LOW volatility: standard weights
+            combined_score = (
+                self.VALUE_WEIGHT * value_signal
+                + self.ORDERBOOK_WEIGHT * orderbook_signal
+                + self.MOMENTUM_WEIGHT * momentum_signal
+                + self.ODDS_WEIGHT * market_signal
+            )
         combined_score = self._clamp(combined_score)
 
         # Position-based dampening: when BTC is far from beat, token
         # pricing reflects fundamental probability.  Contrarian value
         # buys become progressively riskier because the cheap token is
         # cheap for a REASON (BTC is strongly directional).
+        # Scale thresholds by volatility: wider ranges in high vol.
+        dampening_scale = vol_context.dampening_scale if vol_context else 1.0
         rsi_distance = abs(rsi - 50.0)
-        if rsi_distance <= 20:        # RSI 30-70: near beat
+        threshold_start = 20.0 * dampening_scale
+        threshold_moderate = 30.0 * dampening_scale
+        threshold_strong = 40.0 * dampening_scale
+        
+        if rsi_distance <= threshold_start:
             position_factor = 1.0
-        elif rsi_distance <= 30:      # RSI 20-30 or 70-80: moderate
+        elif rsi_distance <= threshold_moderate:
             position_factor = 0.5
-        elif rsi_distance <= 40:      # RSI 10-20 or 80-90: strong
+        elif rsi_distance <= threshold_strong:
             position_factor = 0.15
-        else:                         # RSI <10 or >90: extreme
+        else:
             position_factor = 0.0
-        combined_score *= position_factor
 
         # Direction-dependent threshold: the token we'd BUY determines
         # the conviction bar, not the cheapest token on either side.
@@ -269,6 +286,7 @@ class SignalEngine:
         self,
         indicators: dict[str, float],
         market_odds: dict[str, float],
+        vol_context: VolatilityContext | None = None,
     ) -> tuple[float, str]:
         """Momentum as a confirmation gate, not a primary driver.
 
@@ -288,8 +306,10 @@ class SignalEngine:
         up_price = self._get_up_price(market_odds)
         value_is_up = up_price < 0.50  # value direction
 
-        # Strong persistent trend — potential falling knife
-        strong_trend = abs(roc) > 0.10
+        # Graduated momentum gate (scales with volatility)
+        gate_scale = vol_context.momentum_gate_scale if vol_context else 1.0
+        gate_threshold = 0.10 * gate_scale
+        strong_trend = abs(roc) > gate_threshold
 
         if value_is_up:
             # We want to buy UP. BTC recovering (roc > 0) confirms value.
