@@ -679,13 +679,16 @@ class BTC5MinBot(BaseBot):
 
         # Log market to SQLite
         if self.trade_logger and self.current_market:
-            self.trade_logger.start_market(
+            market_id = self.trade_logger.start_market(
                 slug=self.current_market.slug,
                 question=self.current_market.question,
                 beat_price=self.current_market.reference_price,
                 start_time=self.current_market.start_time.isoformat(),
                 end_time=self.current_market.end_time.isoformat(),
             )
+            # Wire market_id to CryptoPriceFeed for BTC tick logging
+            if self.crypto_feed is not None:
+                self.crypto_feed.market_id = market_id
 
     def _ensure_ws_subscription(self) -> None:
         """Verify the Polymarket WS subscription matches the current market.

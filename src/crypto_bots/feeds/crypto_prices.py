@@ -269,7 +269,7 @@ class CryptoPriceFeed:
                                     price=value,
                                 )
                             except Exception:
-                                pass  # Fire-and-forget
+                                logger.exception("Failed to log BTC tick")
 
     def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
