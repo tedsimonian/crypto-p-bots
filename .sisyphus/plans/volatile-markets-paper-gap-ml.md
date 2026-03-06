@@ -444,7 +444,7 @@ Max Concurrent: 4 (Wave 2)
   3. Paper config: Verify PaperTradingEngine receives failure_rate and fee_pct from Settings. Evidence: .sisyphus/evidence/task-10-paper-config.txt
   **Commit**: `feat(strategy): wire volatility regime into strategy and event bus` — strategy.py, bot.py
 
-- [ ] 11. **End-to-End Integration Verification**
+- [x] 11. **End-to-End Integration Verification**
   **What to do**:
   - This is a VERIFICATION-ONLY task. No code changes.
   - Start the bot in paper mode and run it through ONE complete market cycle
