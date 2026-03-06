@@ -1,0 +1,133 @@
+# Learnings - Volatile Markets Plan
+
+## Conventions & Patterns
+(Agents append findings here after each task)
+
+---
+## Task 1: Volatility Types and Config Settings - Completed
+
+**Timestamp**: 2026-03-06
+
+### What Was Done
+- Added `VolatilityRegime` enum to `src/crypto_bots/core/models.py` with values: LOW, NORMAL, HIGH
+- Added `VolatilityContext` frozen dataclass to models.py with 5 fields:
+  - regime: VolatilityRegime
+  - realized_vol_60s: float
+  - realized_vol_300s: float
+  - dampening_scale: float
+  - momentum_gate_scale: float
+- Added 10 new settings to `src/crypto_bots/core/config.py` Settings dataclass:
+  - vol_regime_lookback_seconds: float = 120.0
+  - vol_high_threshold: float = 0.003
+  - vol_low_threshold: float = 0.001
+  - dampening_rsi_distance_base: float = 20.0
+  - dampening_rsi_distance_max: float = 40.0
+  - momentum_gate_base: float = 0.10
+  - paper_failure_rate: float = 0.10
+  - paper_latency_min_ms: int = 200
+  - paper_latency_max_ms: int = 500
+  - paper_fee_pct: float = 1.5
+
+### Key Patterns Observed
+1. **Enum Pattern**: Used `from enum import Enum` with string values (e.g., `LOW = "LOW"`)
+2. **Frozen Dataclass Pattern**: Used `@dataclass(frozen=True)` for immutable VolatilityContext, matching OrderBookSnapshot and Signal patterns
+3. **Settings Pattern**: All new settings follow existing pattern with simple field defaults (no env var loading needed in __post_init__)
+4. **Backward Compatibility**: All existing settings remain unchanged; new settings have sensible defaults
+
+### Verification Results
+✅ VolatilityContext instantiation works correctly
+✅ VolatilityRegime enum values accessible
+✅ Settings defaults preserved (trade_amount=1.0, take_profit_pct=15.0)
+✅ New settings accessible with correct defaults (vol_regime_lookback_seconds=120.0)
+
+### Dependencies Ready
+- Tasks 4, 5, 6 can now use VolatilityRegime and VolatilityContext types
+- Paper trading simulation parameters are configured and ready for use
+
+## Task 2: Trade Logger Schema Enhancement
+
+### Key Patterns Learned
+
+1. **Table Naming Convention**: All tables use `{prefix}_{tablename}` pattern via `self._t()` helper method
+   - Example: `btc5min_ticks`, `btc5min_orderbook_snapshots`
+   - Allows multiple bot types to share same database with isolated data
+
+2. **CREATE TABLE Pattern**: Use `CREATE TABLE IF NOT EXISTS` with f-string for prefix
+   ```python
+   CREATE TABLE IF NOT EXISTS {self._t("tablename")} (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       ...
+   )
+   ```
+
+3. **INSERT Pattern**: Always use parameterized queries with `?` placeholders
+   - Never use string interpolation for SQL values (SQL injection risk)
+   - Use `self._t('tablename')` for table names (safe, no user input)
+   - Example: `f"INSERT INTO {self._t('ticks')} ... VALUES (?, ?, ?, ...)"`
+
+4. **Method Signature Pattern**: Optional parameters use `Optional[type] = None`
+   - Makes parameters backward compatible
+   - Allows callers to omit parameters they don't have
+
+5. **Thread Safety**: All database operations wrapped in `with self._lock:`
+   - Ensures thread-safe access to SQLite connection
+   - Commit after each operation
+
+6. **WAL Mode**: Already enabled at line 35 in `__init__`
+   - `self._conn.execute("PRAGMA journal_mode=WAL")`
+   - Improves concurrent read/write performance
+
+### Implementation Details
+
+**New Tables Created**:
+- `{prefix}_orderbook_snapshots`: Stores orderbook levels (1-10) with bid/ask prices and sizes
+- `{prefix}_btc_ticks`: Stores BTC price ticks with market_id and timestamp
+- `{prefix}_execution_events`: Tracks trade execution with decision price, fill price, latency, status
+
+**Ticks Table Enhancements**:
+- Added 3 new columns: `realized_vol_60s`, `realized_vol_300s`, `vol_regime`
+- All new columns are REAL or TEXT type (nullable)
+- Updated `log_tick()` signature with optional parameters
+
+**New Public Methods**:
+- `log_orderbook_snapshot()`: Logs orderbook level data
+- `log_btc_tick()`: Logs BTC price ticks
+- `log_execution_event()`: Logs trade execution events
+
+### Verification Results
+- ✓ All 3 new tables created successfully
+- ✓ All 3 new columns added to ticks table
+- ✓ All 3 new methods callable and working
+- ✓ WAL mode enabled
+- ✓ File compiles without syntax errors
+- ✓ Parameterized queries used throughout
+
+
+---
+## Task 3: VolatilityEngine - Completed
+
+**Timestamp**: 2026-03-06
+
+### What Was Done
+- Added `VolatilityEngine` class to `src/crypto_bots/analysis/indicators.py` (after existing IndicatorEngine)
+- 5 static methods: compute_realized_vol, classify_regime, compute_dampening_scale, compute_momentum_gate_scale, build_context
+- Pure raw math (math.log, math.sqrt) — zero pandas dependency
+- Runtime imports for VolatilityRegime/VolatilityContext; TYPE_CHECKING for deque/Settings
+
+### Key Implementation Details
+1. **Log return std dev**: population std dev (`/ n` not `/ (n-1)`) — consistent with short-window tick data
+2. **Regime classification**: uses `max(vol_60s, vol_300s)` so short-term spikes aren't ignored
+3. **Edge case guard**: `_MIN_POINTS = 5` — anything below returns NORMAL with 0.0 vol
+4. **Scale lookup dicts**: class-level `_DAMPENING_SCALE` and `_MOMENTUM_GATE_SCALE` dicts for O(1) lookup
+5. **All methods are @staticmethod** — no instance state needed, matches functional computation style
+
+### Verification Results
+✅ 100 synthetic points (0.05% noise) → vol_60s = 0.000456 > 0
+✅ Empty deque → NORMAL regime, vol=0.0, dampening=1.5, gate=2.0
+✅ 3 points (< 5 min) → NORMAL regime, vol=0.0
+✅ 200 high-vol points (0.5% swings) → regime=HIGH, dampening=2.5, gate=3.0
+✅ LSP diagnostics clean (no errors)
+
+### Dependencies Ready
+- Tasks 4 and 6 can now import and use VolatilityEngine.build_context()
+- VolatilityContext flows into strategy decisions via dampening_scale and momentum_gate_scale
