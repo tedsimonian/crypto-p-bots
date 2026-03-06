@@ -1,3 +1,5 @@
+from enum import Enum
+
 """Core data models for the crypto trading bot framework."""
 
 from dataclasses import dataclass, field
@@ -151,3 +153,22 @@ class CandleData:
     volume: float
     timestamp: datetime
     is_closed: bool
+
+
+class VolatilityRegime(Enum):
+    """Volatility regime classification."""
+
+    LOW = "LOW"
+    NORMAL = "NORMAL"
+    HIGH = "HIGH"
+
+
+@dataclass(frozen=True)
+class VolatilityContext:
+    """Volatility context for strategy decisions."""
+
+    regime: VolatilityRegime
+    realized_vol_60s: float
+    realized_vol_300s: float
+    dampening_scale: float
+    momentum_gate_scale: float

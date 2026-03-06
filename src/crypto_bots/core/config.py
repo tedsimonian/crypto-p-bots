@@ -101,6 +101,22 @@ class Settings:
     # Default 5.  Increase for flaky connections, decrease to fail fast.
     max_order_failures: int = 5
 
+    # Volatility regime settings
+    vol_regime_lookback_seconds: float = 120.0
+    vol_high_threshold: float = 0.003
+    vol_low_threshold: float = 0.001
+
+    # Dampening and momentum gate scaling
+    dampening_rsi_distance_base: float = 20.0
+    dampening_rsi_distance_max: float = 40.0
+    momentum_gate_base: float = 0.10
+
+    # Paper trading simulation parameters
+    paper_failure_rate: float = 0.10
+    paper_latency_min_ms: int = 200
+    paper_latency_max_ms: int = 500
+    paper_fee_pct: float = 1.5
+
     # UI flags
     verbose: bool = False
 
