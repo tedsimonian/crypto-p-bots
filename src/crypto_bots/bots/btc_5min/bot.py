@@ -368,6 +368,11 @@ class BTC5MinBot(BaseBot):
                         self.last_market_odds.get("up_probability", 0.0),
                         self.last_market_odds.get("down_probability", 0.0),
                     )
+                    # Feed price buffer for latency simulation
+                    self.execution_engine.record_price(
+                        self.last_market_odds.get("up_probability", 0.5),
+                        self.last_market_odds.get("down_probability", 0.5),
+                    )
                 seconds_remaining = self._seconds_remaining(self.current_market)
 
                 self._last_indicators = indicators
@@ -1156,13 +1161,16 @@ class BTC5MinBot(BaseBot):
 
     def _place_buy_up(self, market: MarketInfo, amount: float) -> None:
         if isinstance(self.execution_engine, PaperTradingEngine):
-            _ = self.execution_engine.buy_up(
+            response = self.execution_engine.buy_up(
                 market,
                 amount=amount,
                 current_price=self.last_market_odds.get("up_probability", 0.5),
             )
+            up_price = self.last_market_odds.get("up_probability", 0.5)
+            self._log_order_result("BUY", "UP", response, price=up_price, amount=amount)
+            if response.status.upper() in {"REJECTED", "FAILED", "CANCELED"}:
+                raise RuntimeError(response.error_msg or "paper order rejected")
             if self.trade_logger:
-                up_price = self.last_market_odds.get("up_probability", 0.5)
                 _snap = self._trade_snapshot()
                 self.trade_logger.log_trade(
                     action="BUY",
@@ -1179,18 +1187,37 @@ class BTC5MinBot(BaseBot):
             return
         if isinstance(self.execution_engine, OrderManager):
             response = self.execution_engine.buy_up(market, amount=amount)
+            up_price = self.last_market_odds.get("up_probability", 0.5)
+            self._log_order_result("BUY", "UP", response, price=up_price, amount=amount)
             if response.status.upper() in {"REJECTED", "FAILED", "CANCELED"}:
                 raise RuntimeError(response.error_msg or "order rejected")
+            if self.trade_logger:
+                _snap = self._trade_snapshot()
+                self.trade_logger.log_trade(
+                    action="BUY",
+                    direction="UP",
+                    shares=amount / up_price if up_price > 0 else 0,
+                    price=up_price,
+                    cost=amount,
+                    balance_after=self.execution_engine.get_balance().usdc_balance,
+                    btc_price=_snap["btc_price"],
+                    rsi=_snap["rsi"],
+                    signal_score=_snap["signal_score"],
+                    phase=_snap["phase"],
+                )
 
     def _place_buy_down(self, market: MarketInfo, amount: float) -> None:
         if isinstance(self.execution_engine, PaperTradingEngine):
-            _ = self.execution_engine.buy_down(
+            response = self.execution_engine.buy_down(
                 market,
                 amount=amount,
                 current_price=self.last_market_odds.get("down_probability", 0.5),
             )
+            down_price = self.last_market_odds.get("down_probability", 0.5)
+            self._log_order_result("BUY", "DOWN", response, price=down_price, amount=amount)
+            if response.status.upper() in {"REJECTED", "FAILED", "CANCELED"}:
+                raise RuntimeError(response.error_msg or "paper order rejected")
             if self.trade_logger:
-                down_price = self.last_market_odds.get("down_probability", 0.5)
                 _snap = self._trade_snapshot()
                 self.trade_logger.log_trade(
                     action="BUY",
@@ -1207,8 +1234,24 @@ class BTC5MinBot(BaseBot):
             return
         if isinstance(self.execution_engine, OrderManager):
             response = self.execution_engine.buy_down(market, amount=amount)
+            down_price = self.last_market_odds.get("down_probability", 0.5)
+            self._log_order_result("BUY", "DOWN", response, price=down_price, amount=amount)
             if response.status.upper() in {"REJECTED", "FAILED", "CANCELED"}:
                 raise RuntimeError(response.error_msg or "order rejected")
+            if self.trade_logger:
+                _snap = self._trade_snapshot()
+                self.trade_logger.log_trade(
+                    action="BUY",
+                    direction="DOWN",
+                    shares=amount / down_price if down_price > 0 else 0,
+                    price=down_price,
+                    cost=amount,
+                    balance_after=self.execution_engine.get_balance().usdc_balance,
+                    btc_price=_snap["btc_price"],
+                    rsi=_snap["rsi"],
+                    signal_score=_snap["signal_score"],
+                    phase=_snap["phase"],
+                )
 
     def _target_token_price(self, action: str) -> float:
         """Return the token price for the side we're about to buy."""
@@ -1242,6 +1285,30 @@ class BTC5MinBot(BaseBot):
             "signal_score": score,
             "phase": phase or None,
         }
+
+    def _log_order_result(
+        self,
+        action: str,
+        direction: str,
+        response,
+        price: float = 0.0,
+        amount: float = 0.0,
+    ) -> None:
+        """Persist an order attempt (fill or rejection) via TradeLogger."""
+        if not self.trade_logger:
+            return
+        status = getattr(response, "status", "UNKNOWN").upper()
+        error_msg = getattr(response, "error_msg", None)
+        _snap = self._trade_snapshot()
+        self.trade_logger.log_order_event(
+            action=action,
+            direction=direction,
+            price=price,
+            amount=amount,
+            status=status,
+            error_msg=error_msg,
+            phase=_snap.get("phase"),
+        )
 
     @staticmethod
     def _value_size_multiplier(token_price: float) -> float:
@@ -1393,6 +1460,21 @@ class BTC5MinBot(BaseBot):
                             f"Trailing stop sell rejected: {response.error_msg}"
                         )
                         continue
+                    if self.trade_logger:
+                        pnl = (current_price - pos.entry_price) * pos.size
+                        _snap = self._trade_snapshot()
+                        self.trade_logger.log_trade(
+                            action="SELL", direction=pos.direction,
+                            shares=pos.size, price=current_price,
+                            cost=pos.entry_price * pos.size, pnl=pnl,
+                            entry_price=pos.entry_price,
+                            balance_after=self.execution_engine.get_balance().usdc_balance,
+                            exit_reason="trailing_stop",
+                            btc_price=_snap["btc_price"],
+                            rsi=_snap["rsi"],
+                            signal_score=_snap["signal_score"],
+                            phase=_snap["phase"],
+                        )
             except Exception as exc:
                 self.console.warning(f"Trailing stop sell failed: {exc}")
                 continue
@@ -1456,6 +1538,21 @@ class BTC5MinBot(BaseBot):
                             )
                     elif isinstance(self.execution_engine, OrderManager):
                         self.execution_engine.sell_position(pos)
+                        if self.trade_logger:
+                            pnl = (current_price - pos.entry_price) * pos.size
+                            _snap = self._trade_snapshot()
+                            self.trade_logger.log_trade(
+                                action="SELL", direction=pos.direction,
+                                shares=pos.size, price=current_price,
+                                cost=pos.entry_price * pos.size, pnl=pnl,
+                                entry_price=pos.entry_price,
+                                balance_after=self.execution_engine.get_balance().usdc_balance,
+                                exit_reason="stop_loss",
+                                btc_price=_snap["btc_price"],
+                                rsi=_snap["rsi"],
+                                signal_score=_snap["signal_score"],
+                                phase=_snap["phase"],
+                            )
                 except Exception as exc:
                     self.console.warning(
                         f"Per-position stop sell failed: {exc}"
@@ -1714,6 +1811,7 @@ class BTC5MinBot(BaseBot):
                         self.console.warning(
                             f"Take profit partial sell rejected: {response.error_msg}"
                         )
+                        return
                 else:
                     response = self.execution_engine.sell_position(pos)
                     if response.status.upper() in {
@@ -1722,6 +1820,25 @@ class BTC5MinBot(BaseBot):
                         self.console.warning(
                             f"Take profit sell rejected: {response.error_msg}"
                         )
+                        return
+                if self.trade_logger:
+                    pnl = (current_price - pos.entry_price) * shares
+                    _snap = self._trade_snapshot()
+                    self.trade_logger.log_trade(
+                        action="SELL", direction=pos.direction,
+                        shares=shares, price=current_price,
+                        cost=pos.entry_price * shares, pnl=pnl,
+                        entry_price=pos.entry_price,
+                        balance_after=self.execution_engine.get_balance().usdc_balance,
+                        exit_reason="take_profit",
+                        btc_price=_snap["btc_price"],
+                        rsi=_snap["rsi"],
+                        signal_score=_snap["signal_score"],
+                        phase=_snap["phase"],
+                    )
+                # Record take-profit cooldown to prevent immediate re-entry.
+                self._tp_cooldown[pos.direction] = time.monotonic()
+                self._tp_entry_prices[pos.direction] = pos.entry_price
         except Exception as exc:
             self.console.warning(f"Take profit sell failed: {exc}")
 
@@ -1789,6 +1906,21 @@ class BTC5MinBot(BaseBot):
                         )
                 elif isinstance(self.execution_engine, OrderManager):
                     self.execution_engine.sell_position(pos)
+                    if self.trade_logger:
+                        pnl = (current_price - pos.entry_price) * pos.size
+                        _snap = self._trade_snapshot()
+                        self.trade_logger.log_trade(
+                            action="SELL", direction=pos.direction,
+                            shares=pos.size, price=current_price,
+                            cost=pos.entry_price * pos.size, pnl=pnl,
+                            entry_price=pos.entry_price,
+                            balance_after=self.execution_engine.get_balance().usdc_balance,
+                            exit_reason="hold_exit",
+                            btc_price=_snap["btc_price"],
+                            rsi=_snap["rsi"],
+                            signal_score=_snap["signal_score"],
+                            phase=_snap["phase"],
+                        )
             except Exception as exc:
                 self.console.warning(f"HOLD exit sell failed: {exc}")
 
@@ -1912,6 +2044,21 @@ class BTC5MinBot(BaseBot):
                         )
                 elif isinstance(self.execution_engine, OrderManager):
                     self.execution_engine.sell_position(pos)
+                    if self.trade_logger:
+                        pnl = (current_price - pos.entry_price) * pos.size
+                        _snap = self._trade_snapshot()
+                        self.trade_logger.log_trade(
+                            action="SELL", direction=pos.direction,
+                            shares=pos.size, price=current_price,
+                            cost=pos.entry_price * pos.size, pnl=pnl,
+                            entry_price=pos.entry_price,
+                            balance_after=self.execution_engine.get_balance().usdc_balance,
+                            exit_reason="exit_window",
+                            btc_price=_snap["btc_price"],
+                            rsi=_snap["rsi"],
+                            signal_score=_snap["signal_score"],
+                            phase=_snap["phase"],
+                        )
             except Exception as exc:
                 self.console.warning(f"Exit-window sell failed: {exc}")
 
@@ -2077,12 +2224,14 @@ class BTC5MinBot(BaseBot):
             if open_positions:
                 winning_dir = "UP" if outcome == "Up" else "DOWN"
                 total_pnl = 0.0
+                _snap = self._trade_snapshot()
                 for pos in open_positions:
                     if pos.direction == winning_dir:
                         pnl = (1.0 - pos.entry_price) * pos.size
                     else:
                         pnl = -pos.entry_price * pos.size
                     total_pnl += pnl
+                    settle_price = 1.0 if pos.direction == winning_dir else 0.0
                     # Record a synthetic sell trade for PnL tracking
                     self.execution_engine._trades.append(
                         Trade(
@@ -2091,13 +2240,26 @@ class BTC5MinBot(BaseBot):
                             side="SELL",
                             direction=pos.direction,
                             size=pos.size,
-                            price=1.0 if pos.direction == winning_dir else 0.0,
+                            price=settle_price,
                             total_cost=pos.size * pos.entry_price,
                             fee=0.0,
                             timestamp=datetime.now(timezone.utc),
                             is_paper=False,
                         )
                     )
+                    if self.trade_logger:
+                        self.trade_logger.log_trade(
+                            action="SELL", direction=pos.direction,
+                            shares=pos.size, price=settle_price,
+                            cost=pos.entry_price * pos.size, pnl=pnl,
+                            entry_price=pos.entry_price,
+                            balance_after=self.execution_engine.get_balance().usdc_balance,
+                            exit_reason="market_resolution",
+                            btc_price=_snap["btc_price"],
+                            rsi=_snap["rsi"],
+                            signal_score=_snap["signal_score"],
+                            phase=_snap["phase"],
+                        )
                 if total_pnl >= 0:
                     self.console.profit(
                         f"Market resolved {outcome.upper()} — estimated PnL: ${total_pnl:.2f}"
@@ -2106,9 +2268,23 @@ class BTC5MinBot(BaseBot):
                     self.console.loss(
                         f"Market resolved {outcome.upper()} — estimated PnL: ${total_pnl:.2f}"
                     )
+            else:
                 self.console.info(
-                    f"Market resolved {outcome.upper()} — no open positions"
+                    f"Market resolved {self._determine_outcome().upper()} — no open positions"
                 )
+                if self.trade_logger:
+                    _snap = self._trade_snapshot()
+                    self.trade_logger.log_trade(
+                        action="SELL", direction=outcome.upper(),
+                        shares=0, price=1.0 if outcome == "Up" else 0.0,
+                        cost=0, pnl=0,
+                        balance_after=self.execution_engine.get_balance().usdc_balance,
+                        exit_reason="market_resolution",
+                        btc_price=_snap["btc_price"],
+                        rsi=_snap["rsi"],
+                        signal_score=_snap["signal_score"],
+                        phase=_snap["phase"],
+                    )
     def _determine_outcome(self) -> str:
         if (
             self.current_market_entry_price is None
@@ -2364,6 +2540,24 @@ class BTC5MinBot(BaseBot):
                 f"{status}  \u2502  {perf}",
                 "bold magenta" if ml_bench["is_warm"] else "yellow",
             ))
+
+        # ── Execution realism / FOK stats ──
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            rej = self.execution_engine.get_rejection_stats()
+            if rej["attempts"] > 0:
+                analysis_entries.append((
+                    "Rejections",
+                    f"{rej['rejections']}/{rej['attempts']} ({rej['rate']:.1f}%)",
+                    "red" if rej["rate"] > 10 else "yellow",
+                ))
+        elif isinstance(self.execution_engine, OrderManager):
+            fok = self.execution_engine.get_fok_stats()
+            if fok["attempts"] > 0:
+                analysis_entries.append((
+                    "FOK Rejects",
+                    f"{fok['rejections']}/{fok['attempts']} ({fok['rate']:.1f}%)",
+                    "red" if fok["rate"] > 10 else "yellow",
+                ))
 
         return {
             "market_name": market_name,

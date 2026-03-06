@@ -52,3 +52,33 @@ to patterns that only work under idealized conditions.
 | Track and log FOK rejection rate in live | Quantifies missed opportunities |
 | Widen `min_edge` for live mode | Only takes trades with enough buffer for real friction |
 | Use `--ml-training-data-source single` when live | Avoids paper bias in model training |
+
+## Recommended Configuration Tuning
+
+With realistic slippage (0.5–2.0%), fill failures (7.5%), and latency (1–4 tick delay)
+now active, paper win rate will drop. These CLI flag adjustments compensate for the
+added friction. Test in paper mode before applying to live.
+
+### Selectivity (biggest impact)
+
+| Flag | Default | Suggested | Why |
+|------|---------|-----------|-----|
+| `--min-edge` | `0.10` | `0.15`–`0.20` | A 10% edge gets eaten by 1–2% entry + exit slippage. Wider edge survives friction. |
+| `--decision-threshold` | `0.20` | `0.25`–`0.30` | Higher bar = fewer but higher-conviction entries. |
+| `--take-profit-pct` | `15.0` | `10.0`–`12.0` | Net profit on winners is smaller after slippage on both sides. Take gains earlier. |
+
+### Risk management
+
+| Flag | Default | Suggested | Why |
+|------|---------|-----------|-----|
+| `--per-position-stop-loss` | `20.0` | `15.0` | Entry is worse by 1–2%, so -20% at exit is really -22%. Cut earlier. |
+| `--hold-exit-loss-pct` | `12.0` | `10.0` | Same logic — exit slippage stacks on top of displayed loss. |
+| `--tp-cooldown` | `0` | `30`–`60` | After TP, wait before re-entering. Re-entry at a worse price is more punishing now. |
+| `--take-profit-price-ceiling` | `0.85` | `0.75`–`0.80` | Cash out sooner when tokens get expensive. Asymmetric risk is worse with exit slippage. |
+
+### Don't change
+
+| Flag | Why leave it |
+|------|-------------|
+| `--amount` / `--risk-pct` | Increasing size to chase losses amplifies variance. |
+| `--max-order-failures` | Simulated rejections count as failures now. Lowering this skips markets too fast. |

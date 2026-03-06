@@ -135,8 +135,36 @@ class TradeLogger:
                 signal_score    REAL,
                 phase           TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS {self._t("order_events")} (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id      INTEGER,
+                market_id       INTEGER,
+                timestamp       TEXT    NOT NULL,
+                action          TEXT    NOT NULL,
+                direction       TEXT    NOT NULL,
+                price           REAL,
+                amount          REAL,
+                status          TEXT    NOT NULL,
+                error_msg       TEXT,
+                phase           TEXT
+            );
             """
         )
+
+        # Add columns to sessions table if they don't exist (migration)
+        try:
+            self._conn.execute(
+                f"ALTER TABLE {self._t('sessions')} ADD COLUMN total_attempts INTEGER DEFAULT 0"
+            )
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute(
+                f"ALTER TABLE {self._t('sessions')} ADD COLUMN total_rejections INTEGER DEFAULT 0"
+            )
+        except sqlite3.OperationalError:
+            pass
 
     # ------------------------------------------------------------------
     # Session lifecycle
@@ -187,6 +215,8 @@ class TradeLogger:
         total_pnl: float,
         total_trades: int,
         win_rate: float,
+        total_attempts: int = 0,
+        total_rejections: int = 0,
     ) -> None:
         """Close the current session with final stats."""
         if self._session_id is None:
@@ -195,13 +225,16 @@ class TradeLogger:
             self._conn.execute(
                 f"UPDATE {self._t('sessions')} "
                 "SET ended_at=?, ending_balance=?, total_pnl=?, "
-                "total_trades=?, win_rate=? WHERE id=?",
+                "total_trades=?, win_rate=?, total_attempts=?, "
+                "total_rejections=? WHERE id=?",
                 (
                     datetime.now().isoformat(),
                     ending_balance,
                     total_pnl,
                     total_trades,
                     win_rate,
+                    total_attempts,
+                    total_rejections,
                     self._session_id,
                 ),
             )
@@ -406,6 +439,39 @@ class TradeLogger:
                     btc_price,
                     rsi,
                     signal_score,
+                    phase,
+                ),
+            )
+            self._conn.commit()
+
+    def log_order_event(
+        self,
+        *,
+        action: str,
+        direction: str,
+        price: Optional[float] = None,
+        amount: Optional[float] = None,
+        status: str,
+        error_msg: Optional[str] = None,
+        phase: Optional[str] = None,
+    ) -> None:
+        """Log an order attempt (fill or rejection) for rejection-rate analysis."""
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO {self._t('order_events')} "
+                "(session_id, market_id, timestamp, action, direction, "
+                "price, amount, status, error_msg, phase) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    self._session_id,
+                    self._current_market_id,
+                    datetime.now().isoformat(),
+                    action,
+                    direction,
+                    price,
+                    amount,
+                    status,
+                    error_msg,
                     phase,
                 ),
             )

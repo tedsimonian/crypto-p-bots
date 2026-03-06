@@ -65,6 +65,9 @@ class OrderManager:
         self.console = console
         self.rate_limiter = rate_limiter if rate_limiter is not None else ORDER_LIMITER
         self._trades: list[Trade] = []
+        # FOK rejection tracking
+        self.fok_attempts: int = 0
+        self.fok_rejections: int = 0
 
     def buy_up(self, market: MarketInfo, amount: float) -> OrderResponse:
         if amount <= 0:
@@ -422,8 +425,12 @@ class OrderManager:
         )
 
         try:
+            self.fok_attempts += 1
             raw_response = self.client.post_order(signed_order, OrderType.FOK)
-            return self._to_order_response(raw_response)
+            resp = self._to_order_response(raw_response)
+            if resp.status.upper() in {"REJECTED", "FAILED", "CANCELED"}:
+                self.fok_rejections += 1
+            return resp
         except PolyApiException as exc:
             if exc.status_code is None:
                 size_est = rounded_amount / rounded_price if side == BUY else rounded_amount
@@ -445,6 +452,19 @@ class OrderManager:
                     ) from retry_exc
 
             raise self._translate_api_error(exc, "place your order") from exc
+
+    def get_fok_stats(self) -> dict:
+        """Return FOK order attempt/rejection statistics."""
+        rate = (
+            (self.fok_rejections / self.fok_attempts * 100.0)
+            if self.fok_attempts > 0
+            else 0.0
+        )
+        return {
+            "attempts": self.fok_attempts,
+            "rejections": self.fok_rejections,
+            "rate": rate,
+        }
 
     def _find_matching_open_order(
         self,

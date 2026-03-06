@@ -1,5 +1,6 @@
 """Paper trading engine for simulated Polymarket trading."""
 
+import random
 import uuid
 from datetime import datetime
 from typing import List, Optional
@@ -13,8 +14,18 @@ from crypto_bots.core.models import (
     Trade,
 )
 
-# Fixed slippage: 0.5% added to buy price
-_SLIPPAGE_PCT = 0.005
+# Simulated fill-failure probability (midpoint of 5-10% target range).
+_REJECTION_RATE = 0.075
+
+
+def _random_slippage() -> float:
+    """Random slippage between 0.5 % and 2.0 % per trade.
+
+    Real-world slippage depends on order size vs book depth, market
+    impact, and price movement between signal and execution.  A flat
+    constant underestimates friction on most trades.
+    """
+    return random.uniform(0.005, 0.020)
 
 
 class PaperTradingEngine:
@@ -50,6 +61,14 @@ class PaperTradingEngine:
 
         # Closed/resolved positions for current market (cleared on rotation)
         self._closed_positions: list[Position] = []
+
+        # --- Realism simulation state ---
+        # Fill-failure tracking
+        self._total_order_attempts: int = 0
+        self._rejection_count: int = 0
+
+        # Latency simulation: price history buffer (last N ticks)
+        self._price_buffer: dict[str, list[float]] = {"up": [], "down": []}
 
     # ------------------------------------------------------------------
     # Trading interface (matches OrderManager)
@@ -112,8 +131,24 @@ class PaperTradingEngine:
         now = datetime.now()
         order_id = f"paper-sell-{uuid.uuid4().hex[:12]}"
 
-        # Apply slippage (unfavourable for seller)
-        actual_price = current_price * (1 - _SLIPPAGE_PCT)
+        # --- Simulated FOK rejection ---
+        self._total_order_attempts += 1
+        if random.random() < _REJECTION_RATE:
+            self._rejection_count += 1
+            if self._console:
+                self._console.warning(
+                    "[PAPER] Simulated FOK rejection on SELL (orderbook too thin)"
+                )
+            return OrderResponse(
+                order_id=order_id, status="REJECTED",
+                error_msg="Simulated FOK rejection", timestamp=now,
+            )
+
+        # Use latency-delayed price instead of instantaneous price
+        current_price = self._latent_price(current_price, "YES" if position.direction == "UP" else "NO")
+
+        # Apply variable slippage (unfavourable for seller)
+        actual_price = current_price * (1 - _random_slippage())
         actual_price = max(actual_price, 0.01)
 
         # Proceeds = shares * sell price
@@ -184,7 +219,23 @@ class PaperTradingEngine:
         now = datetime.now()
         order_id = f"paper-sell-{uuid.uuid4().hex[:12]}"
 
-        actual_price = current_price * (1 - _SLIPPAGE_PCT)
+        # --- Simulated FOK rejection ---
+        self._total_order_attempts += 1
+        if random.random() < _REJECTION_RATE:
+            self._rejection_count += 1
+            if self._console:
+                self._console.warning(
+                    "[PAPER] Simulated FOK rejection on partial SELL (orderbook too thin)"
+                )
+            return OrderResponse(
+                order_id=order_id, status="REJECTED",
+                error_msg="Simulated FOK rejection", timestamp=now,
+            )
+
+        # Use latency-delayed price
+        current_price = self._latent_price(current_price, "YES" if position.direction == "UP" else "NO")
+
+        actual_price = current_price * (1 - _random_slippage())
         actual_price = max(actual_price, 0.01)
 
         proceeds = shares_to_sell * actual_price
@@ -384,6 +435,19 @@ class PaperTradingEngine:
         now = datetime.now()
         order_id = f"paper-{uuid.uuid4().hex[:12]}"
 
+        # --- Simulated FOK rejection ---
+        self._total_order_attempts += 1
+        if random.random() < _REJECTION_RATE:
+            self._rejection_count += 1
+            if self._console:
+                self._console.warning(
+                    "[PAPER] Simulated FOK rejection on BUY (orderbook too thin)"
+                )
+            return OrderResponse(
+                order_id=order_id, status="REJECTED",
+                error_msg="Simulated FOK rejection", timestamp=now,
+            )
+
         # Check balance
         if amount > self._balance:
             if self._console:
@@ -398,8 +462,11 @@ class PaperTradingEngine:
                 timestamp=now,
             )
 
-        # Apply slippage
-        actual_price = current_price * (1 + _SLIPPAGE_PCT)
+        # Use latency-delayed price instead of instantaneous price
+        current_price = self._latent_price(current_price, side)
+
+        # Apply variable slippage
+        actual_price = current_price * (1 + _random_slippage())
         # Cap at $1.00 (max price for binary market)
         actual_price = min(actual_price, 1.0)
 
@@ -470,6 +537,50 @@ class PaperTradingEngine:
             status="FILLED",
             timestamp=now,
         )
+
+    # ------------------------------------------------------------------
+    # Realism helpers
+    # ------------------------------------------------------------------
+
+    def record_price(self, up_price: float, down_price: float) -> None:
+        """Record tick prices for latency simulation.
+
+        Called each tick by the bot loop so the engine can simulate
+        execution on a stale price (1-4 ticks behind).
+        """
+        self._price_buffer["up"].append(up_price)
+        self._price_buffer["down"].append(down_price)
+        # Keep only last 10 prices to bound memory
+        for key in self._price_buffer:
+            if len(self._price_buffer[key]) > 10:
+                self._price_buffer[key] = self._price_buffer[key][-10:]
+
+    def _latent_price(self, current_price: float, side: str) -> float:
+        """Return a price delayed by 1-4 ticks to simulate execution latency.
+
+        In live trading, orders go through rate-limit waits, API calls,
+        signing, and round-trips.  By the time the order lands the signal
+        price can be stale.
+        """
+        delay = random.randint(1, 4)
+        key = "up" if side == "YES" else "down"
+        buf = self._price_buffer.get(key, [])
+        if len(buf) >= delay:
+            return buf[-delay]
+        return current_price  # not enough history yet
+
+    def get_rejection_stats(self) -> dict:
+        """Return simulated rejection statistics."""
+        rate = (
+            (self._rejection_count / self._total_order_attempts * 100.0)
+            if self._total_order_attempts > 0
+            else 0.0
+        )
+        return {
+            "attempts": self._total_order_attempts,
+            "rejections": self._rejection_count,
+            "rate": rate,
+        }
 
     def update_position_prices(
         self, market_slug: str, up_price: float, dn_price: float
