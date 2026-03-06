@@ -1,5 +1,7 @@
 """Paper trading engine for simulated Polymarket trading."""
 
+import random
+import time
 import uuid
 from datetime import datetime
 from typing import List, Optional
@@ -28,16 +30,25 @@ class PaperTradingEngine:
         self,
         initial_balance: float = 1000.0,
         console: Optional[BotConsole] = None,
+        failure_rate: float = 0.0,
+        latency_range_ms: tuple[int, int] = (0, 0),
+        fee_pct: float = 0.0,
     ) -> None:
         """Initialize paper trading engine with virtual USDC balance.
 
         Args:
             initial_balance: Starting USDC balance for the virtual wallet.
             console: BotConsole for output. If None, messages are silenced.
+            failure_rate: Probability of order rejection (0.0-1.0).
+            latency_range_ms: (min_ms, max_ms) simulated order delay.
+            fee_pct: Fee percentage applied to fills (e.g., 1.5 for 1.5%).
         """
         self._balance: float = initial_balance
         self._initial_balance: float = initial_balance
         self._console: Optional[BotConsole] = console
+        self._failure_rate: float = failure_rate
+        self._latency_range_ms: tuple[int, int] = latency_range_ms
+        self._fee_pct: float = fee_pct
 
         # Open positions keyed by (market_slug, side)
         self._positions: dict[tuple[str, str], Position] = {}
@@ -398,8 +409,31 @@ class PaperTradingEngine:
                 timestamp=now,
             )
 
-        # Apply slippage
+        # Simulate latency
+        if self._latency_range_ms[1] > 0:
+            delay_ms = random.uniform(self._latency_range_ms[0], self._latency_range_ms[1])
+            time.sleep(delay_ms / 1000.0)
+            # Note: Price would have moved during delay in real trading
+            # For simplicity, we use the same current_price
+        
+        # Simulate order failure
+        if self._failure_rate > 0 and random.random() < self._failure_rate:
+            if self._console:
+                self._console.warning(f"[PAPER] Order rejected (simulated failure)")
+            return OrderResponse(
+                order_id=order_id,
+                status="REJECTED",
+                error_msg="Simulated order failure",
+                timestamp=datetime.now(),
+            )
+
+        # Apply slippage (base slippage, could be vol-adjusted)
         actual_price = current_price * (1 + _SLIPPAGE_PCT)
+        
+        # Apply fees
+        if self._fee_pct > 0:
+            actual_price = actual_price * (1 + self._fee_pct / 100.0)
+        
         # Cap at $1.00 (max price for binary market)
         actual_price = min(actual_price, 1.0)
 
@@ -454,7 +488,7 @@ class PaperTradingEngine:
                 size=size,
                 price=actual_price,
                 total_cost=amount,
-                fee=0.0,
+                fee=amount * (self._fee_pct / 100.0) if self._fee_pct > 0 else 0.0,
                 timestamp=now,
                 is_paper=True,
             )
