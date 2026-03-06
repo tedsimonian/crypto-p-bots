@@ -113,7 +113,38 @@ class TradeLogger:
                 ask_depth         REAL,
                 pressure_ratio    REAL,
                 balance           REAL,
-                position_exposure REAL
+                position_exposure REAL,
+                realized_vol_60s  REAL,
+                realized_vol_300s REAL,
+                vol_regime        TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS {self._t("orderbook_snapshots")} (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                tick_id           INTEGER NOT NULL,
+                level             INTEGER NOT NULL,
+                bid_price         REAL    NOT NULL,
+                bid_size          REAL    NOT NULL,
+                ask_price         REAL    NOT NULL,
+                ask_size          REAL    NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS {self._t("btc_ticks")} (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                market_id         INTEGER NOT NULL,
+                timestamp         TEXT    NOT NULL,
+                price             REAL    NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS {self._t("execution_events")} (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                trade_id          INTEGER NOT NULL,
+                decision_price    REAL,
+                fill_price        REAL    NOT NULL,
+                latency_ms        INTEGER,
+                status            TEXT    NOT NULL,
+                attempt_number    INTEGER,
+                error_message     TEXT
             );
 
             CREATE TABLE IF NOT EXISTS {self._t("trades")} (
@@ -308,6 +339,9 @@ class TradeLogger:
         position_factor: Optional[float] = None,
         balance: Optional[float] = None,
         position_exposure: Optional[float] = None,
+        realized_vol_60s: Optional[float] = None,
+        realized_vol_300s: Optional[float] = None,
+        vol_regime: Optional[str] = None,
     ) -> int:
         """Log one signal-evaluation tick. Returns tick_id."""
         extras = self._parse_decision_extras(decision_reason)
@@ -323,8 +357,9 @@ class TradeLogger:
                 "value_signal, orderbook_signal, momentum_signal, odds_signal, "
                 "combined_score, position_factor, threshold, "
                 "phase, action, edge, reason, "
-                "bid_depth, ask_depth, pressure_ratio, balance, position_exposure) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "bid_depth, ask_depth, pressure_ratio, balance, position_exposure, "
+                "realized_vol_60s, realized_vol_300s, vol_regime) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     self._current_market_id,
                     datetime.now().isoformat(),
@@ -355,6 +390,9 @@ class TradeLogger:
                     orderbook_metrics.get("pressure_ratio", 1.0),
                     balance,
                     position_exposure,
+                    realized_vol_60s,
+                    realized_vol_300s,
+                    vol_regime,
                 ),
             )
             self._conn.commit()
@@ -408,6 +446,64 @@ class TradeLogger:
                     signal_score,
                     phase,
                 ),
+            )
+            self._conn.commit()
+
+    def log_orderbook_snapshot(
+        self,
+        *,
+        tick_id: int,
+        level: int,
+        bid_price: float,
+        bid_size: float,
+        ask_price: float,
+        ask_size: float,
+    ) -> None:
+        """Log an orderbook snapshot at a specific level (1-10)."""
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO {self._t('orderbook_snapshots')} "
+                "(tick_id, level, bid_price, bid_size, ask_price, ask_size) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (tick_id, level, bid_price, bid_size, ask_price, ask_size),
+            )
+            self._conn.commit()
+
+    def log_btc_tick(
+        self,
+        *,
+        market_id: int,
+        timestamp: str,
+        price: float,
+    ) -> None:
+        """Log a BTC price tick."""
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO {self._t('btc_ticks')} "
+                "(market_id, timestamp, price) "
+                "VALUES (?, ?, ?)",
+                (market_id, timestamp, price),
+            )
+            self._conn.commit()
+
+    def log_execution_event(
+        self,
+        *,
+        trade_id: int,
+        decision_price: Optional[float] = None,
+        fill_price: Optional[float] = None,
+        latency_ms: Optional[int] = None,
+        status: str = "pending",
+        attempt_number: Optional[int] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        """Log an execution event for a trade."""
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO {self._t('execution_events')} "
+                "(trade_id, decision_price, fill_price, latency_ms, status, attempt_number, error_message) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (trade_id, decision_price, fill_price, latency_ms, status, attempt_number, error_message),
             )
             self._conn.commit()
 
