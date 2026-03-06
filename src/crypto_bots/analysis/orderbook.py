@@ -14,14 +14,14 @@ class OrderBookAnalyzer:
 
     console: BotConsole
 
-    def analyze(self, book: OrderBookSnapshot) -> dict[str, float]:
+    def analyze(self, book: OrderBookSnapshot) -> dict[str, Any]:
         """Compute order book metrics from a snapshot.
 
         Args:
             book: OrderBookSnapshot with bids and asks
 
         Returns:
-            Dictionary with keys: imbalance, spread, midpoint, bid_depth, ask_depth, pressure_ratio
+            Dictionary with keys: imbalance, spread, midpoint, bid_depth, ask_depth, pressure_ratio, levels
         """
         # Handle empty order book
         if not book.bids or not book.asks:
@@ -67,7 +67,7 @@ class OrderBookAnalyzer:
         else:
             pressure_ratio = 1.0
 
-        metrics = {
+        metrics: dict[str, Any] = {
             "imbalance": imbalance,
             "spread": spread,
             "midpoint": midpoint,
@@ -85,6 +85,18 @@ class OrderBookAnalyzer:
             self.console.info(
                 f"Order book leans toward DOWN ({int((1 - imbalance) * 100)}% selling pressure)"
             )
+
+        # Build raw levels for persistence / logging (top 10)
+        levels: list[dict[str, Any]] = []
+        for i in range(min(10, max(len(book.bids), len(book.asks)))):
+            levels.append({
+                "level": i + 1,
+                "bid_price": book.bids[i].price if i < len(book.bids) else 0.0,
+                "bid_size": book.bids[i].size if i < len(book.bids) else 0.0,
+                "ask_price": book.asks[i].price if i < len(book.asks) else 0.0,
+                "ask_size": book.asks[i].size if i < len(book.asks) else 0.0,
+            })
+        metrics["levels"] = levels
 
         return metrics
 

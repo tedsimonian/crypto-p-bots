@@ -371,7 +371,7 @@ Max Concurrent: 4 (Wave 2)
   2. Interface: Verify buy_up accepts decision_price kwarg. Evidence: .sisyphus/evidence/task-7-signature.txt
   **Commit**: `feat(trading): log execution metrics to SQLite` — trading.py
 
-- [ ] 8. **BTC Price Tick Persistence**
+- [x] 8. **BTC Price Tick Persistence**
   **What to do**:
   - Modify `src/crypto_bots/feeds/crypto_prices.py`:
   - Add optional `trade_logger` param to CryptoPriceFeed constructor
@@ -391,7 +391,7 @@ Max Concurrent: 4 (Wave 2)
   2. No market: Verify no logging when market_id is None. Evidence: .sisyphus/evidence/task-8-no-market.txt
   **Commit**: `feat(feeds): persist BTC price ticks to SQLite` — crypto_prices.py
 
-- [ ] 9. **Orderbook Snapshot Persistence**
+- [x] 9. **Orderbook Snapshot Persistence**
   **What to do**:
   - Modify `src/crypto_bots/feeds/polymarket.py`:
   - Add optional `trade_logger` param to PolymarketFeed constructor
@@ -412,7 +412,7 @@ Max Concurrent: 4 (Wave 2)
   2. No price_change logging: Simulate price_change event → verify NO orderbook_snapshot logged. Evidence: .sisyphus/evidence/task-9-no-incremental.txt
   **Commit**: `feat(feeds): persist orderbook snapshots to SQLite` — polymarket.py, orderbook.py
 
-- [ ] 10. **Strategy Integration + Regime Wiring**
+- [x] 10. **Strategy Integration + Regime Wiring**
   **What to do**:
   - Modify `src/crypto_bots/bots/btc_5min/strategy.py`:
   - Update `evaluate()` to accept optional `vol_context: VolatilityContext = None` and forward it to `signal_engine.generate()`

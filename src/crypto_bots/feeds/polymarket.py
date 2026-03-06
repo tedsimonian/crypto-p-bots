@@ -19,10 +19,13 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import websocket  # websocket-client
 from crypto_bots.core.utils import safe_float
+
+if TYPE_CHECKING:
+    from crypto_bots.analysis.trade_logger import TradeLogger
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +50,7 @@ class PolymarketFeed:
         feed.stop()
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, trade_logger: TradeLogger | None = None) -> None:
         self._lock = threading.Lock()
         self._ws: websocket.WebSocketApp | None = None
         self._thread: threading.Thread | None = None
@@ -88,6 +91,9 @@ class PolymarketFeed:
         # Optional callback fired on price/book updates (outside the lock).
         # Signature: callback(event_type: str, data: dict) -> None
         self.on_price_update: Optional[Callable[[str, dict[str, Any]], None]] = None
+
+        # Optional trade logger for persisting orderbook snapshots
+        self.trade_logger = trade_logger
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -576,6 +582,24 @@ class PolymarketFeed:
                 cb("book", data)
             except Exception:
                 logger.exception("Error in on_price_update callback")
+
+        # Log full orderbook snapshot to SQLite (fire-and-forget)
+        if self.trade_logger:
+            try:
+                snap_bids = data.get("bids", [])[:10]
+                snap_asks = data.get("asks", [])[:10]
+                tick_id = int(time.time() * 1000)
+                for i in range(max(len(snap_bids), len(snap_asks))):
+                    self.trade_logger.log_orderbook_snapshot(
+                        tick_id=tick_id,
+                        level=i + 1,
+                        bid_price=float(snap_bids[i]["price"]) if i < len(snap_bids) else 0.0,
+                        bid_size=float(snap_bids[i]["size"]) if i < len(snap_bids) else 0.0,
+                        ask_price=float(snap_asks[i]["price"]) if i < len(snap_asks) else 0.0,
+                        ask_size=float(snap_asks[i]["size"]) if i < len(snap_asks) else 0.0,
+                    )
+            except Exception:
+                pass  # Fire-and-forget
 
     def _handle_price_change(self, data: dict[str, Any]) -> None:
         changes = data.get("price_changes", [])

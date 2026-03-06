@@ -18,13 +18,15 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import websocket  # websocket-client
 
 from crypto_bots.core.models import CandleData
 from crypto_bots.core.utils import safe_float
 
+if TYPE_CHECKING:
+    from crypto_bots.analysis.trade_logger import TradeLogger
 logger = logging.getLogger(__name__)
 
 _WS_URL = "wss://ws-live-data.polymarket.com"
@@ -48,7 +50,7 @@ class CryptoPriceFeed:
         feed.stop()
     """
 
-    def __init__(self, symbol: str = "btcusdt") -> None:
+    def __init__(self, symbol: str = "btcusdt", *, trade_logger: TradeLogger | None = None) -> None:
         self.symbol = symbol.lower()
         self._lock = threading.Lock()
         self._ws: websocket.WebSocketApp | None = None
@@ -69,6 +71,14 @@ class CryptoPriceFeed:
         # Rolling buffer of recent prices for trend calculation
         self._price_history: deque[tuple[float, float]] = deque(maxlen=600)
         # ^^ (timestamp, price) — ~5 min at 2 updates/sec
+
+        # Optional trade logger for BTC tick persistence
+        self.trade_logger = trade_logger
+        self.market_id: int | None = None  # Set by bot.py when market is active
+
+        # Throttled tick logging (every Nth update)
+        self._log_every_n: int = 5
+        self._log_counter: int = 0
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -247,6 +257,19 @@ class CryptoPriceFeed:
                             cb(value)
                         except Exception:
                             logger.exception("Error in on_price_update callback")
+                    # Throttled BTC tick logging (every 5th update)
+                    self._log_counter += 1
+                    if self._log_counter >= self._log_every_n:
+                        self._log_counter = 0
+                        if self.trade_logger and self.market_id is not None:
+                            try:
+                                self.trade_logger.log_btc_tick(
+                                    market_id=self.market_id,
+                                    timestamp=datetime.now(tz=timezone.utc).isoformat(),
+                                    price=value,
+                                )
+                            except Exception:
+                                pass  # Fire-and-forget
 
     def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
