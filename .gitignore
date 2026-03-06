@@ -54,4 +54,4 @@ htmlcov/
 .uv/
 
 # Runtime databases
-trade_logs/*.db
+trade_logs/
