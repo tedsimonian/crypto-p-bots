@@ -3,7 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import importlib
 import threading
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from crypto_bots.analysis.trade_logger import TradeLogger
 
 from crypto_bots.core.console import BotConsole
 from crypto_bots.core.exceptions import TradingError
@@ -59,14 +63,16 @@ def _tick_size_decimals(tick_size: float) -> int:
 
 class OrderManager:
     def __init__(
-        self, client: Any, console: BotConsole, rate_limiter: RateLimiter
+        self, client: Any, console: BotConsole, rate_limiter: RateLimiter,
+        trade_logger: TradeLogger | None = None,
     ) -> None:
         self.client = client
         self.console = console
         self.rate_limiter = rate_limiter if rate_limiter is not None else ORDER_LIMITER
         self._trades: list[Trade] = []
+        self._trade_logger = trade_logger
 
-    def buy_up(self, market: MarketInfo, amount: float) -> OrderResponse:
+    def buy_up(self, market: MarketInfo, amount: float, *, decision_price: float | None = None) -> OrderResponse:
         if amount <= 0:
             raise TradingError("Buy amount must be greater than zero.")
 
@@ -79,6 +85,7 @@ class OrderManager:
             price=price,
             amount=amount,
             market=market,
+            decision_price=decision_price,
         )
         size_est = amount / price if price > 0 else 0
         self._trades.append(Trade(
@@ -98,7 +105,7 @@ class OrderManager:
         )
         return response
 
-    def buy_down(self, market: MarketInfo, amount: float) -> OrderResponse:
+    def buy_down(self, market: MarketInfo, amount: float, *, decision_price: float | None = None) -> OrderResponse:
         if amount <= 0:
             raise TradingError("Buy amount must be greater than zero.")
 
@@ -111,6 +118,7 @@ class OrderManager:
             price=price,
             amount=amount,
             market=market,
+            decision_price=decision_price,
         )
         size_est = amount / price if price > 0 else 0
         self._trades.append(Trade(
@@ -388,6 +396,7 @@ class OrderManager:
         price: float,
         amount: float,
         market: MarketInfo,
+        decision_price: float | None = None,
     ) -> OrderResponse:
         """Place a FOK (Fill-Or-Kill) market order.
 
@@ -421,11 +430,32 @@ class OrderManager:
             ),
         )
 
+        attempt = 1
+        start_time = time.monotonic()
         try:
             raw_response = self.client.post_order(signed_order, OrderType.FOK)
-            return self._to_order_response(raw_response)
+            latency_ms = int((time.monotonic() - start_time) * 1000)
+            result = self._to_order_response(raw_response)
+            self._log_execution(
+                decision_price=decision_price,
+                fill_price=rounded_price,
+                latency_ms=latency_ms,
+                status=result.status or "FILLED",
+                attempt_number=attempt,
+                error_message=result.error_msg,
+            )
+            return result
         except PolyApiException as exc:
+            latency_ms = int((time.monotonic() - start_time) * 1000)
             if exc.status_code is None:
+                self._log_execution(
+                    decision_price=decision_price,
+                    fill_price=0.0,
+                    latency_ms=latency_ms,
+                    status="TIMEOUT",
+                    attempt_number=attempt,
+                    error_message=str(exc),
+                )
                 size_est = rounded_amount / rounded_price if side == BUY else rounded_amount
                 duplicate = self._find_matching_open_order(token_id, side, size_est, rounded_price)
                 if duplicate is not None:
@@ -435,16 +465,71 @@ class OrderManager:
                         fallback_error="The exchange accepted your order before the timeout.",
                     )
 
+                attempt = 2
+                start_time = time.monotonic()
                 try:
                     retry_response = self.client.post_order(signed_order, OrderType.FOK)
-                    return self._to_order_response(retry_response)
+                    latency_ms = int((time.monotonic() - start_time) * 1000)
+                    result = self._to_order_response(retry_response)
+                    self._log_execution(
+                        decision_price=decision_price,
+                        fill_price=rounded_price,
+                        latency_ms=latency_ms,
+                        status=result.status or "FILLED",
+                        attempt_number=attempt,
+                        error_message=result.error_msg,
+                    )
+                    return result
                 except PolyApiException as retry_exc:
+                    latency_ms = int((time.monotonic() - start_time) * 1000)
+                    self._log_execution(
+                        decision_price=decision_price,
+                        fill_price=0.0,
+                        latency_ms=latency_ms,
+                        status="FAILED",
+                        attempt_number=attempt,
+                        error_message=str(retry_exc),
+                    )
                     raise self._translate_api_error(
                         retry_exc,
                         "place your order after a temporary network timeout",
                     ) from retry_exc
 
+            self._log_execution(
+                decision_price=decision_price,
+                fill_price=0.0,
+                latency_ms=latency_ms,
+                status="REJECTED",
+                attempt_number=attempt,
+                error_message=str(exc),
+            )
             raise self._translate_api_error(exc, "place your order") from exc
+
+    def _log_execution(
+        self,
+        *,
+        decision_price: float | None,
+        fill_price: float | None,
+        latency_ms: int,
+        status: str,
+        attempt_number: int,
+        error_message: str | None,
+    ) -> None:
+        """Fire-and-forget execution event logging."""
+        if self._trade_logger is None:
+            return
+        try:
+            self._trade_logger.log_execution_event(
+                trade_id=len(self._trades) + 1,
+                decision_price=decision_price,
+                fill_price=fill_price if fill_price is not None else 0.0,
+                latency_ms=latency_ms,
+                status=status,
+                attempt_number=attempt_number,
+                error_message=error_message,
+            )
+        except Exception:
+            pass  # Fire-and-forget: never block order execution
 
     def _find_matching_open_order(
         self,

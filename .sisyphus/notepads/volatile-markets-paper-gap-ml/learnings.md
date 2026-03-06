@@ -131,3 +131,42 @@
 ### Dependencies Ready
 - Tasks 4 and 6 can now import and use VolatilityEngine.build_context()
 - VolatilityContext flows into strategy decisions via dampening_scale and momentum_gate_scale
+
+
+---
+## Task 7: Execution Metrics Logging in Live OrderManager
+
+**Timestamp**: 2026-03-06
+
+### What Was Done
+- Modified `src/crypto_bots/polymarket/trading.py` (OrderManager class)
+- Added `trade_logger: TradeLogger | None = None` param to constructor
+- Added `decision_price: float | None = None` keyword-only param to `buy_up()` and `buy_down()`
+- Added `decision_price` param to `_post_fok_order()` (positional, default None)
+- Wrapped timing (`time.monotonic()`) around ALL `post_order()` calls in `_post_fok_order`
+- Added `_log_execution()` fire-and-forget helper method that calls `trade_logger.log_execution_event()`
+- Logs ALL attempts: first attempt, timeout attempts, retry attempts, rejected attempts
+
+### Key Patterns
+1. **TYPE_CHECKING import**: Used `if TYPE_CHECKING:` block to import TradeLogger without runtime dependency
+2. **Keyword-only param**: `decision_price` uses `*` separator for backward compatibility
+3. **Fire-and-forget**: `_log_execution()` wraps logging in bare `except Exception: pass` to never block order flow
+4. **fill_price sentinel**: Uses 0.0 for failed attempts since execution_events.fill_price is NOT NULL in schema
+5. **trade_id proxy**: Uses `len(self._trades) + 1` as session-local trade sequence number
+6. **Status mapping**: FILLED (success), TIMEOUT (status_code=None), FAILED (retry failure), REJECTED (API error)
+7. **Attempt tracking**: attempt=1 for first try, attempt=2 for retry after timeout
+
+### Verification Results
+✅ OrderManager.__init__ accepts trade_logger param (optional, default None)
+✅ buy_up accepts decision_price kwarg (keyword-only)
+✅ buy_down accepts decision_price kwarg (keyword-only)
+✅ _post_fok_order accepts decision_price param
+✅ _log_execution has all 6 required fields
+✅ time module imported for latency measurement
+✅ LSP diagnostics clean (no errors)
+
+### Important Notes for Integration (Task 11)
+- Sell methods (sell_position, sell_partial) also get execution logging via _post_fok_order
+- Sell methods pass decision_price=None (no signal price for exits)
+- Existing callers of buy_up/buy_down work unchanged (decision_price defaults to None)
+- trade_logger=None means no logging overhead (early return in _log_execution)
