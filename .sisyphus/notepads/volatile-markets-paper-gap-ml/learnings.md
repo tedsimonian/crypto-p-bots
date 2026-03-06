@@ -170,3 +170,53 @@
 - Sell methods pass decision_price=None (no signal price for exits)
 - Existing callers of buy_up/buy_down work unchanged (decision_price defaults to None)
 - trade_logger=None means no logging overhead (early return in _log_execution)
+
+---
+## Task 6: Position Dampening + Confirmation Fixes - Completed
+
+**Timestamp**: 2026-03-06
+
+### What Was Done
+- Added imports to bot.py: `VolatilityEngine` from indicators, `VolatilityRegime` and `VolatilityContext` from models
+- Added instance variable `self._vol_context: VolatilityContext | None = None` in __init__ (line 121)
+- Compute VolatilityContext each tick before strategy.evaluate() (lines 357-361):
+  - Guarded with `if self.crypto_feed:` to handle None case
+  - Calls `VolatilityEngine.build_context(self.crypto_feed._price_history, self.settings)`
+- Added HIGH vol regime bypass in `_apply_signal_confirmation()` (lines 1920-1921):
+  - Checks `if self._vol_context and self._vol_context.regime == VolatilityRegime.HIGH`
+  - Returns decision immediately (skips 2-tick confirmation debounce)
+- Updated `log_tick()` call to include 3 vol params (lines 400-402):
+  - `realized_vol_60s=self._vol_context.realized_vol_60s if self._vol_context else None`
+  - `realized_vol_300s=self._vol_context.realized_vol_300s if self._vol_context else None`
+  - `vol_regime=self._vol_context.regime.value if self._vol_context else None`
+- Added 2 keys to `_build_dashboard_state()` return dict (lines 2471-2472):
+  - `"vol_regime": self._vol_context.regime.value if self._vol_context else "NORMAL"`
+  - `"realized_vol": self._vol_context.realized_vol_60s if self._vol_context else 0.0`
+
+### Key Implementation Details
+1. **Null Safety**: All vol_context accesses guarded with `if self._vol_context` checks
+2. **Enum Value Access**: Used `.regime.value` to get string representation for logging/dashboard
+3. **Fallback Defaults**: 
+   - vol_regime defaults to "NORMAL" string in dashboard
+   - realized_vol defaults to 0.0 in dashboard
+   - log_tick params default to None when vol_context is None
+4. **HIGH Vol Bypass**: Placed at TOP of _apply_signal_confirmation() before hold_decision creation
+   - Ensures HIGH vol acts on first signal without 2-tick debounce
+   - Returns original decision (BUY_UP/BUY_DOWN) immediately
+
+### Verification Results
+✅ LSP diagnostics clean (only pre-existing dict type arg error at line 1260)
+✅ Bot imports successfully: `from crypto_bots.bots.btc_5min.bot import BTC5MinBot`
+✅ All 6 edits in place and syntactically correct
+✅ Null safety guards prevent AttributeError on None crypto_feed
+
+### Dependencies & Notes
+- Task 10 (strategy.py wiring) will add vol_context param to strategy.evaluate()
+- For now, vol_context is computed but not passed to strategy (will be wired in Task 10)
+- Dashboard rendering is additive - new keys don't break existing layout
+- HIGH vol bypass is independent of strategy changes - works immediately
+
+### Code Patterns Established
+1. **Null-safe context access**: `self._vol_context.field if self._vol_context else default`
+2. **Enum value extraction**: `.regime.value` for string representation
+3. **Conditional computation**: `if self.crypto_feed:` before accessing feed attributes

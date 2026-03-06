@@ -29,6 +29,8 @@ from crypto_bots.polymarket.trading import HeartbeatManager, OrderManager
 from crypto_bots.bots.btc_5min.commands import CommandExecutor, CommandInput
 from crypto_bots.core.rate_limiter import ORDER_LIMITER
 from crypto_bots.analysis.trade_logger import TradeLogger
+from crypto_bots.analysis.indicators import VolatilityEngine
+from crypto_bots.core.models import VolatilityRegime, VolatilityContext
 from crypto_bots.core.console import format_usd
 from crypto_bots.core.events import EventBus, PriceEvent
 
@@ -116,6 +118,7 @@ class BTC5MinBot(BaseBot):
         self._signal_state: str = "NEUTRAL"
         # NEUTRAL / CONFIRMING_UP / LONG_UP / CONFIRMING_DOWN / LONG_DOWN
         self._signal_confirming_from: str = "NEUTRAL"
+        self._vol_context: VolatilityContext | None = None
 
     def setup(self) -> None:
         # Check internet connectivity before proceeding
@@ -350,6 +353,13 @@ class BTC5MinBot(BaseBot):
                 self._last_indicators = indicators
 
                 # P5: Pass time_remaining to strategy for mean reversion signal
+                # Compute volatility context before strategy evaluation
+                if self.crypto_feed:
+                    self._vol_context = VolatilityEngine.build_context(
+                        self.crypto_feed._price_history,
+                        self.settings
+                    )
+
                 raw_decision = self.strategy.evaluate(
                     indicators=indicators,
                     orderbook_metrics=self.last_orderbook_metrics,
@@ -387,6 +397,9 @@ class BTC5MinBot(BaseBot):
                         position_factor=_pos_factor,
                         balance=_balance,
                         position_exposure=_exposure,
+                        realized_vol_60s=self._vol_context.realized_vol_60s if self._vol_context else None,
+                        realized_vol_300s=self._vol_context.realized_vol_300s if self._vol_context else None,
+                        vol_regime=self._vol_context.regime.value if self._vol_context else None,
                     )
 
                 # P4: Per-position stop loss (before trailing stops)
@@ -1903,6 +1916,10 @@ class BTC5MinBot(BaseBot):
         state = self._signal_state
         came_from = self._signal_confirming_from
 
+        # HIGH vol bypass: skip confirmation, act immediately
+        if self._vol_context and self._vol_context.regime == VolatilityRegime.HIGH:
+            return decision
+
         hold_decision = StrategyDecision(
             action="HOLD",
             edge=decision.edge,
@@ -2451,6 +2468,8 @@ class BTC5MinBot(BaseBot):
             ))
 
         return {
+            "vol_regime": self._vol_context.regime.value if self._vol_context else "NORMAL",
+            "realized_vol": self._vol_context.realized_vol_60s if self._vol_context else 0.0,
             "market_name": market_name,
             "market_end_time": market_end_time,
             "market_start_time": market_start_time,

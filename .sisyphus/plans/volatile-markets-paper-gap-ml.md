@@ -314,7 +314,7 @@ Max Concurrent: 4 (Wave 2)
   4. No-regression: Default params (0, 0, 0) → behavior identical to current (instant fill, 0.5% slippage, no failures, no fees). Evidence: .sisyphus/evidence/task-5-backward-compat.txt
   **Commit**: `fix(paper): add realistic slippage, failure sim, latency, and fees` — paper.py
 
-- [ ] 6. **Position Dampening + Confirmation Fixes**
+- [x] 6. **Position Dampening + Confirmation Fixes**
   **What to do**:
   - Modify `src/crypto_bots/bots/btc_5min/bot.py`:
   - **Vol-scaled dampening**: In `_build_window_indicators()` (or wherever position_factor is applied), pass VolatilityContext to the signal engine. The signal engine (Task 4) handles the actual dampening scaling. Bot.py's job is to COMPUTE the VolatilityContext each tick and pass it through.
