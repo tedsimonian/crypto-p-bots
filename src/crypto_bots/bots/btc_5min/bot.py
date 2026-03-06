@@ -126,7 +126,12 @@ class BTC5MinBot(BaseBot):
         
         self.market_discovery = MarketDiscovery(self.settings, self.console)
         if self.settings.paper_mode:
-            self.execution_engine = PaperTradingEngine(console=self.console)
+            self.execution_engine = PaperTradingEngine(
+                console=self.console,
+                failure_rate=self.settings.paper_failure_rate,
+                latency_range_ms=(self.settings.paper_latency_min_ms, self.settings.paper_latency_max_ms),
+                fee_pct=self.settings.paper_fee_pct,
+            )
             self.console.info("Running in paper mode with simulated orders")
         else:
             auth = PolymarketAuth(self.settings)
@@ -135,6 +140,7 @@ class BTC5MinBot(BaseBot):
                 client=self.client,
                 console=self.console,
                 rate_limiter=ORDER_LIMITER,
+                trade_logger=self.trade_logger,
             )
             self.heartbeat = HeartbeatManager(
                 self.client, self.settings.heartbeat_interval
@@ -177,7 +183,7 @@ class BTC5MinBot(BaseBot):
 
         # Real-time WebSocket feeds — start immediately so data is
         # flowing before the first market is discovered.
-        self.polymarket_feed = PolymarketFeed()
+        self.polymarket_feed = PolymarketFeed(trade_logger=self.trade_logger)
         self.polymarket_feed.on_price_update = self._on_token_price_event
         self.polymarket_feed.start()
         self.console.info("Connected to Polymarket real-time market feed")
@@ -185,7 +191,7 @@ class BTC5MinBot(BaseBot):
         # Stagger WS connections to avoid triggering Cloudflare 429
         time.sleep(2)
 
-        self.crypto_feed = CryptoPriceFeed(symbol="btcusdt")
+        self.crypto_feed = CryptoPriceFeed(symbol="btcusdt", trade_logger=self.trade_logger)
         self.crypto_feed.on_price_update = self._on_btc_price_event
         self.crypto_feed.start()
         self.console.info("Connected to real-time Bitcoin price feed")
@@ -365,6 +371,7 @@ class BTC5MinBot(BaseBot):
                     orderbook_metrics=self.last_orderbook_metrics,
                     market_odds=self.last_market_odds,
                     time_remaining_seconds=seconds_remaining,
+                    vol_context=self._vol_context,
                 )
 
                 # P2: Signal confirmation debounce

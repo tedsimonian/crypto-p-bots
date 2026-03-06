@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from crypto_bots.analysis.signals import SignalEngine
 from crypto_bots.core.console import BotConsole
 from crypto_bots.core.models import StrategyDecision
+
+if TYPE_CHECKING:
+    from crypto_bots.core.models import VolatilityContext
 
 
 class BTC5MinStrategy:
@@ -31,10 +36,12 @@ class BTC5MinStrategy:
         orderbook_metrics: dict[str, float],
         market_odds: dict[str, float],
         time_remaining_seconds: int = 300,
+        vol_context: VolatilityContext | None = None,
     ) -> StrategyDecision:
         return self.signal_engine.evaluate(
             indicators,
             orderbook_metrics,
             market_odds,
             time_remaining_seconds=time_remaining_seconds,
+            vol_context=vol_context,
         )
