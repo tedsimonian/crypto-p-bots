@@ -346,7 +346,7 @@ Max Concurrent: 4 (Wave 2)
   4. No-regression: When CryptoPriceFeed has no data (empty deque), VolatilityContext defaults to NORMAL regime. Evidence: .sisyphus/evidence/task-6-no-data-fallback.txt
   **Commit**: `fix(bot): vol-scaled dampening and adaptive signal confirmation` — bot.py
 
-- [ ] 7. **Live Execution Metrics Logging**
+- [x] 7. **Live Execution Metrics Logging**
   **What to do**:
   - Modify `src/crypto_bots/polymarket/trading.py` (OrderManager):
   - After every order attempt (success or failure), log to SQLite via trade_logger:
