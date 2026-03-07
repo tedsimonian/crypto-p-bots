@@ -111,6 +111,10 @@ class Settings:
     dampening_rsi_distance_max: float = 40.0
     momentum_gate_base: float = 0.10
 
+    # Macro trend settings
+    macro_trend_weight: float = 0.0
+    macro_trend_window: str = "24h"
+
     # Paper trading simulation parameters
     paper_failure_rate: float = 0.10
     paper_latency_min_ms: int = 200
@@ -280,3 +284,14 @@ def validate_settings(settings: Settings) -> None:
                 f"trailing-take-profit-pct must be between 0 and 100 "
                 f"(got {settings.trailing_take_profit_pct})"
             )
+
+    # Validate macro trend settings
+    if not (0.0 <= settings.macro_trend_weight <= 1.0):
+        raise ConfigError(
+            f"macro-trend-weight must be between 0 and 1 (got {settings.macro_trend_weight})"
+        )
+    valid_windows = ["24h", "1w", "2w", "1m"]
+    if settings.macro_trend_window not in valid_windows:
+        raise ConfigError(
+            f"macro-trend-window must be one of {valid_windows} (got '{settings.macro_trend_window}')"
+        )

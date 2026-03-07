@@ -37,6 +37,8 @@ class BTC5MinStrategy:
         market_odds: dict[str, float],
         time_remaining_seconds: int = 300,
         vol_context: VolatilityContext | None = None,
+        macro_trend_change_pct: float = 0.0,
+        macro_trend_weight: float = 0.0,
     ) -> StrategyDecision:
         return self.signal_engine.evaluate(
             indicators,
@@ -44,4 +46,6 @@ class BTC5MinStrategy:
             market_odds,
             time_remaining_seconds=time_remaining_seconds,
             vol_context=vol_context,
+            macro_trend_change_pct=macro_trend_change_pct,
+            macro_trend_weight=macro_trend_weight,
         )

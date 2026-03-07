@@ -293,6 +293,29 @@ def start(
         ),
         rich_help_panel="Take Profit",
     ),
+    # ── Macro Trend ─────────────────────────────────────────────────
+    macro_trend_weight: float = typer.Option(
+        0.0,
+        "--macro-trend-weight",
+        "-M",
+        envvar="MACRO_TREND_WEIGHT",
+        help=(
+            "Weight for the macro trend indicator (0 to 1). "
+            "Adjusts decision score by up to ±0.1. [default: 0.0]"
+        ),
+        rich_help_panel="Macro Trend",
+    ),
+    macro_trend_window: str = typer.Option(
+        "24h",
+        "--macro-trend-window",
+        "-W",
+        envvar="MACRO_TREND_WINDOW",
+        help=(
+            "Window size for the macro trend indicator. "
+            "[options: 24h, 1w, 2w, 1m. default: 24h]"
+        ),
+        rich_help_panel="Macro Trend",
+    ),
 ) -> None:
     """Start a trading bot with specified configuration."""
 
@@ -331,6 +354,8 @@ def start(
         "max_order_failures": max_order_failures,
         "hold_exit_loss_pct": hold_exit_loss,
         "hold_exit_time_threshold": hold_exit_time,
+        "macro_trend_weight": macro_trend_weight,
+        "macro_trend_window": macro_trend_window,
     }
     # Optional fields — only override Settings defaults when explicitly provided
     # via CLI flag or environment variable.  When None (not specified anywhere),
@@ -394,7 +419,8 @@ def start(
         f"[bold cyan]Hard Loss Limit:[/bold cyan] {_hard_loss_text(settings)}\n"
         f"[bold cyan]Risk Rule:[/bold cyan] {_risk_rule_text(settings)}\n"
         f"[bold cyan]Min Balance:[/bold cyan] {_min_balance_text(settings)}\n"
-        f"[bold cyan]Take Profit:[/bold cyan] {_take_profit_text(settings)}"
+        f"[bold cyan]Take Profit:[/bold cyan] {_take_profit_text(settings)}\n"
+        f"[bold cyan]Macro Trend:[/bold cyan] {settings.macro_trend_weight:.2f} (window: {settings.macro_trend_window})"
     )
     console.console.print(
         Panel(banner_text, title="[bold]Starting Bot[/bold]", expand=False)

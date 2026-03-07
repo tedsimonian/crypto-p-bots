@@ -167,6 +167,16 @@ class TradeLogger:
                 signal_score    REAL,
                 phase           TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS {self._t("macro_trends")} (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp         TEXT    NOT NULL,
+                window_size       TEXT    NOT NULL,
+                change_pct        REAL    NOT NULL,
+                macro_score       REAL    NOT NULL,
+                is_active         INTEGER NOT NULL,
+                adjustment        REAL    NOT NULL
+            );
             """
         )
 
@@ -514,6 +524,34 @@ class TradeLogger:
                 "(market_id, timestamp, price) "
                 "VALUES (?, ?, ?)",
                 (market_id, timestamp, price),
+            )
+            self._conn.commit()
+
+    def log_macro_trend(
+        self,
+        *,
+        window_size: str,
+        change_pct: float,
+        macro_score: float,
+        is_active: bool,
+        adjustment: float,
+    ) -> None:
+        """Log a macro trend snapshot for a specific window."""
+        with self._lock:
+            self._conn.execute(
+                f"""
+                INSERT INTO {self._t("macro_trends")} (
+                    timestamp, window_size, change_pct, macro_score, is_active, adjustment
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    datetime.now().isoformat(),
+                    window_size,
+                    change_pct,
+                    macro_score,
+                    1 if is_active else 0,
+                    adjustment,
+                ),
             )
             self._conn.commit()
 

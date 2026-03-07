@@ -62,6 +62,7 @@ class BTC5MinBot(BaseBot):
         self.event_bus: EventBus | None = None
         self._last_periodic_check: float = 0.0  # monotonic ts for periodic tasks
         self._last_dashboard_rebuild: float = 0.0  # monotonic ts for dashboard state rebuilds
+        self._last_macro_check: float = 0.0  # monotonic ts for macro trend logging
 
         self.current_market: MarketInfo | None = None
         self.current_market_entry_price: float | None = None
@@ -371,12 +372,18 @@ class BTC5MinBot(BaseBot):
                         self.settings
                     )
 
+                macro_trend_pct = 0.0
+                if self.feed:
+                    macro_trend_pct = self.feed.get_price_change_pct(self.settings.macro_trend_window)
+
                 raw_decision = self.strategy.evaluate(
                     indicators=indicators,
                     orderbook_metrics=self.last_orderbook_metrics,
                     market_odds=self.last_market_odds,
                     time_remaining_seconds=seconds_remaining,
                     vol_context=self._vol_context,
+                    macro_trend_change_pct=macro_trend_pct,
+                    macro_trend_weight=self.settings.macro_trend_weight,
                 )
 
                 # P2: Signal confirmation debounce
@@ -522,6 +529,38 @@ class BTC5MinBot(BaseBot):
             self._ensure_ws_subscription()
             # Hard loss limit (balance check)
             self._check_hard_loss_limit()
+
+        # Macro Trend Logging: every 10 minutes (600 s)
+        if now - self._last_macro_check >= 600.0:
+            self._update_macro_trends()
+            self._last_macro_check = now
+
+    def _update_macro_trends(self) -> None:
+        """Fetch and log macro trends for all windows."""
+        if self.feed is None or self.trade_logger is None:
+            return
+
+        windows = ["24h", "1w", "2w", "1m"]
+        for window in windows:
+            try:
+                change_pct = self.feed.get_price_change_pct(window)
+                is_active = (window == self.settings.macro_trend_window)
+                
+                macro_score = 0.0
+                adjustment = 0.0
+                if self.strategy and self.strategy.signal_engine:
+                    macro_score = self.strategy.signal_engine._calculate_macro_score(change_pct)
+                    adjustment = macro_score * self.settings.macro_trend_weight * 0.1
+
+                self.trade_logger.log_macro_trend(
+                    window_size=window,
+                    change_pct=change_pct,
+                    macro_score=macro_score,
+                    is_active=is_active,
+                    adjustment=adjustment
+                )
+            except Exception as exc:
+                self.console.warning(f"Failed to fetch/log macro trend for {window}: {exc}")
     # ------------------------------------------------------------------
     # Interactive command callbacks
     # ------------------------------------------------------------------

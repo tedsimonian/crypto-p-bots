@@ -37,6 +37,8 @@ class SignalEngine:
         time_remaining_seconds: int = 300,
         *,
         vol_context: VolatilityContext | None = None,
+        macro_trend_change_pct: float = 0.0,
+        macro_trend_weight: float = 0.0,
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
@@ -86,6 +88,11 @@ class SignalEngine:
                 + self.ODDS_WEIGHT * market_signal
             )
         combined_score = self._clamp(combined_score)
+
+        # Macro trend adjustment: configurable up to ±0.1
+        macro_score = self._calculate_macro_score(macro_trend_change_pct)
+        macro_adjustment = macro_score * macro_trend_weight * 0.1
+        combined_score = self._clamp(combined_score + macro_adjustment)
 
         # Position-based dampening: when BTC is far from beat, token
         # pricing reflects fundamental probability.  Contrarian value
@@ -195,9 +202,14 @@ class SignalEngine:
         ]
 
         momentum_gate_note = " [MOMENTUM BLOCKED]" if momentum_blocked else ""
+        macro_note = (
+            f" [Macro: {macro_trend_change_pct:+.2f}% -> {macro_adjustment:+.2f}]"
+            if macro_trend_weight > 0
+            else ""
+        )
         reason = (
             f"{value_note}. {orderbook_note}. {momentum_note}. "
-            f"{market_note}. {phase_note}.{momentum_gate_note} "
+            f"{market_note}. {phase_note}.{momentum_gate_note}{macro_note} "
             f"Score {combined_score:+.2f} vs threshold {effective_threshold:.2f}, "
             f"action is {action}."
         )
@@ -459,3 +471,10 @@ class SignalEngine:
     @staticmethod
     def _clamp(value: float, minimum: float = -1.0, maximum: float = 1.0) -> float:
         return max(minimum, min(maximum, value))
+
+    def _calculate_macro_score(self, pct_change: float) -> float:
+        """Calculate a -1 to 1 score from a macro price change percentage.
+
+        Normalization: ±2% change maps to ±1.0, clamped at ±1.0.
+        """
+        return self._clamp(pct_change / 2.0)

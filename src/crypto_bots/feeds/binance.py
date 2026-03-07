@@ -35,6 +35,10 @@ class BinanceFeed(BaseFeed):
         self._twm: Optional[ThreadedWebsocketManager] = None
         self._console = BotConsole()
 
+        # Cache for macro trend data: {window: (timestamp, change_pct)}
+        self._macro_cache: dict[str, tuple[float, float]] = {}
+        self._cache_ttl = 600  # 10 minutes
+
     def start(self) -> None:
         """Pre-load historical candles then start WebSocket stream."""
         self._preload_history()
@@ -79,6 +83,57 @@ class BinanceFeed(BaseFeed):
         with self._lock:
             candles = list(self._candles)
             return candles[-count:]
+
+    def get_price_change_pct(self, window: str) -> float:
+        """Get the % price change over a given lookback window.
+
+        Supported windows: '24h', '1w', '2w', '1m'.
+        Results are cached for 10 minutes to avoid redundant REST calls.
+        """
+        now = time.time()
+        with self._lock:
+            if window in self._macro_cache:
+                ts, val = self._macro_cache[window]
+                if now - ts < self._cache_ttl:
+                    return val
+
+        try:
+            client = Client()
+            if window == "24h":
+                ticker = client.get_ticker(symbol=self.symbol)
+                change = float(ticker.get("priceChangePercent", 0.0))
+            else:
+                # Map window to days
+                days_map = {"1w": 7, "2w": 14, "1m": 30}
+                days = days_map.get(window, 1)
+                
+                # Fetch daily candles. We need `days + 1` to get the change over `days`
+                # (from open of oldest to close of newest).
+                klines = client.get_klines(
+                    symbol=self.symbol,
+                    interval=Client.KLINE_INTERVAL_1DAY,
+                    limit=days + 1
+                )
+                if not klines or len(klines) < 2:
+                    return 0.0
+                
+                # The last kline is the partial current day.
+                # We want the change from the open of klines[0] to the close of klines[-1].
+                start_price = float(klines[0][1])  # Open
+                end_price = float(klines[-1][4])    # Close
+                
+                if start_price > 0:
+                    change = ((end_price - start_price) / start_price) * 100.0
+                else:
+                    change = 0.0
+
+            with self._lock:
+                self._macro_cache[window] = (now, change)
+            return change
+
+        except Exception as exc:
+            logger.warning("Failed to fetch macro trend (%s): %s", window, exc)
+            return 0.0
 
     def _preload_history(self) -> None:
         """Load historical candles via Binance REST API.
