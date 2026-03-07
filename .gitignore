@@ -55,4 +55,4 @@ htmlcov/
 
 # Runtime databases
 trade_logs/
-*.db
+*.db*
