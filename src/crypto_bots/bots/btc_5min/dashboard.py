@@ -324,14 +324,90 @@ class DynamicCommandInput:
             buf = self._command_input.get_buffer()
 
         text = Text()
-        text.append(" > ", style="bold cyan")
-        if buf:
-            text.append(buf, style="bold white")
+        active = self._command_input is not None and getattr(self._command_input, "is_active", lambda: True)()
+
+        if active:
+            text.append(" > ", style="bold white")
+            if buf:
+                text.append(buf, style="bold bright_white")
+            else:
+                text.append("type a command...", style="dim")
+            text.append("\u2588", style="bold bright_white")  # block cursor
         else:
-            text.append("type a command (help for options)", style="dim")
-        text.append("\u2588", style="bold white")  # block cursor
+            text.append("   ", style="dim")
+            text.append("Press Enter to type command", style="dim italic")
 
         yield from text.__rich_console__(console, options)
+
+
+class BrailleGraph:
+    """Renders a price history as a high-resolution Braille sparkline.
+    
+    Optimized to avoid large matrix allocations and redundant loops.
+    Reads data live from the crypto_feed if provided.
+    """
+
+    def __init__(self, crypto_feed: Any, width: int, height: int) -> None:
+        self.crypto_feed = crypto_feed
+        self.width = max(1, width)
+        self.height = max(1, height)
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        # Extract live price history
+        data = []
+        if self.crypto_feed is not None:
+            # Check if it has the price_history attribute/lock
+            if hasattr(self.crypto_feed, "_price_history"):
+                with self.crypto_feed._lock:
+                    data = [p for _, p in self.crypto_feed._price_history if p > 0]
+        
+        if not data:
+            yield Text("No price data available", style="dim")
+            return
+
+        # Braille: 2 dots wide, 4 dots high per character
+        pixel_width = self.width * 2
+        pixel_height = self.height * 4
+
+        # Slice data to fit pixel_width (latest points)
+        points = data[-pixel_width:]
+        if len(points) < 2:
+            yield Text("Insufficient data to plot", style="dim")
+            return
+
+        p_min, p_max = min(points), max(points)
+        p_range = p_max - p_min if p_max > p_min else 1.0
+
+        # Normalize points to pixel_height
+        norm_y = [
+            int(((p - p_min) / p_range) * (pixel_height - 1))
+            for p in points
+        ]
+
+        # If data is shorter than pixel_width, pad front with the first known value
+        if len(norm_y) < pixel_width:
+            padding = [norm_y[0]] * (pixel_width - len(norm_y))
+            norm_y = padding + norm_y
+
+        # Braille dot mapping (Unicode 0x2800 + bits)
+        dot_map = [[1, 8], [2, 16], [4, 32], [64, 128]]
+
+        output_lines = []
+        for row in range(self.height):
+            char_line = []
+            y_base = (self.height - 1 - row) * 4
+            for col in range(self.width):
+                res = 0
+                x_base = col * 2
+                for dx in range(2):
+                    px = x_base + dx
+                    py_val = norm_y[px]
+                    if y_base <= py_val < y_base + 4:
+                        res |= dot_map[py_val - y_base][dx]
+                char_line.append(chr(0x2800 + res))
+            output_lines.append("".join(char_line))
+
+        yield Text("\n".join(output_lines), style="cyan")
 
 
 class DynamicPositionsTable:
@@ -429,19 +505,21 @@ class BotDashboard:
 
         status_h = 8
         data_h = 14
-        bottom_h = 28
+        bottom_h = 18 # reduced base from 28 to leave more room
+        tab_bar_h = 1
         command_h = 1
-        fixed = status_h + data_h + bottom_h + command_h  # 51
+        fixed = status_h + data_h + bottom_h + tab_bar_h + command_h
 
         # Transfer a quarter of the logs space to the config/analysis row.
         log_space = term_height - fixed
         transfer = max(0, log_space // 4)
         bottom_h += transfer
+        
         # On very small terminals, shrink bottom_row and data_row so logs
         # still get at least a few lines.
         min_log_h = 5  # 3 content + 2 panel border
-        if term_height < fixed + min_log_h:
-            overshoot = fixed + min_log_h - term_height
+        if term_height < (fixed + min_log_h):
+            overshoot = (fixed + min_log_h) - term_height
             # Reduce bottom first (config/analysis are least urgent)
             reduce_bottom = min(overshoot, bottom_h - 4)
             bottom_h -= reduce_bottom
@@ -453,15 +531,47 @@ class BotDashboard:
         root = Layout(name="root", size=term_height)
         root.split_column(
             Layout(name="status", size=status_h),
-            Layout(name="data_row", size=data_h),
-            Layout(name="logs"),  # ratio=1 fills remaining
-            Layout(name="bottom_row", size=bottom_h),
+            Layout(name="content"),  # ratio=1 fills remaining
+            Layout(name="tab_bar", size=tab_bar_h),
             Layout(name="command", size=command_h),
         )
 
-        # How many log lines fit in the remaining space (minus panel border)
-        log_panel_h = term_height - status_h - data_h - bottom_h - command_h
-        max_log_lines = max(1, log_panel_h - 2)
+        curr_tab = state.get("current_tab", "MAIN")
+
+        if curr_tab == "GRAPH":
+            root["content"].update(self._render_graph(state))
+        else:
+            # Main view: split content into data_row, logs, bottom_row
+            root["content"].split_column(
+                Layout(name="data_row", size=data_h),
+                Layout(name="logs"),  # ratio=1
+                Layout(name="bottom_row", size=bottom_h),
+            )
+            # Positions | Trades — side by side, compact
+            root["content"]["data_row"].split_row(
+                Layout(name="positions"),
+                Layout(name="trades"),
+            )
+            root["content"]["data_row"]["positions"].update(self._render_positions(state))
+            root["content"]["data_row"]["trades"].update(self._render_trades(state))
+
+            # How many log lines fit in the remaining space (minus panel border)
+            # In MAIN tab, content area has (term - status - tab - cmd) height.
+            # Log height is (content_h - data_h - bottom_h)
+            content_h = term_height - status_h - 1 - command_h
+            log_panel_h = content_h - data_h - bottom_h
+            max_log_lines = max(1, log_panel_h - 2)
+
+            # Logs — tailed scrolling activity feed
+            root["content"]["logs"].update(self._render_logs(state, max_lines=max_log_lines))
+
+            # Config | Analysis — split view
+            root["content"]["bottom_row"].split_row(
+                Layout(name="config"),
+                Layout(name="analysis"),
+            )
+            root["content"]["bottom_row"]["config"].update(self._render_config(state))
+            root["content"]["bottom_row"]["analysis"].update(self._render_analysis(state))
 
         # Status — dynamic countdown + BTC + Up/Down + signals + summary
         root["status"].update(
@@ -471,24 +581,8 @@ class BotDashboard:
             )
         )
 
-        # Positions | Trades — side by side, compact
-        root["data_row"].split_row(
-            Layout(name="positions"),
-            Layout(name="trades"),
-        )
-        root["data_row"]["positions"].update(self._render_positions(state))
-        root["data_row"]["trades"].update(self._render_trades(state))
-
-        # Logs — tailed scrolling activity feed
-        root["logs"].update(self._render_logs(state, max_lines=max_log_lines))
-
-        # Config | Analysis — split view
-        root["bottom_row"].split_row(
-            Layout(name="config"),
-            Layout(name="analysis"),
-        )
-        root["bottom_row"]["config"].update(self._render_config(state))
-        root["bottom_row"]["analysis"].update(self._render_analysis(state))
+        # Tab Bar
+        root["tab_bar"].update(self._render_tab_bar(state))
 
         # Command input prompt
         root["command"].update(self._render_command_input(state))
@@ -719,6 +813,61 @@ class BotDashboard:
             title="[bold cyan]Analysis[/bold cyan]",
             subtitle="[dim]momentum \u2022 strategy \u2022 risk[/dim]",
         )
+
+    # ------------------------------------------------------------------ #
+    # Graph Tab
+    # ------------------------------------------------------------------ #
+
+    def _render_graph(self, state: Dict[str, Any]) -> Layout:
+        crypto_feed = state.get("crypto_feed")
+        
+        term_width = self.console.console.width
+        # Calculate available height for graph: term - status - tab_bar - command - panel_borders
+        available_h = self.console.console.height - 8 - 1 - 1 - 2
+        available_w = term_width - 4 # panel padding
+
+        # Max size constraints
+        graph_h = min(available_h, 30)
+        graph_w = min(available_w, 120)
+
+        # Center the graph using Layout nested splits
+        container = Layout(name="graph_container")
+        container.split_column(
+            Layout(name="top_pad"),
+            Layout(name="middle", size=graph_h),
+            Layout(name="bottom_pad"),
+        )
+        container["middle"].split_row(
+            Layout(name="left_pad"),
+            Layout(name="graph_box", size=graph_w),
+            Layout(name="right_pad"),
+        )
+
+        chart = BrailleGraph(crypto_feed, width=graph_w - 2, height=graph_h - 2)
+        content = Panel(chart, title="[bold cyan]Market Movement (High-Res)[/bold cyan]", height=graph_h, width=graph_w)
+        container["middle"]["graph_box"].update(content)
+        
+        return container
+
+    # ------------------------------------------------------------------ #
+    # Tab Bar
+    # ------------------------------------------------------------------ #
+
+    def _render_tab_bar(self, state: Dict[str, Any]) -> Text:
+        curr_tab = state.get("current_tab", "MAIN")
+        out = Text()
+        out.append("  ")
+
+        tabs = [("MAIN", "1 - Main"), ("GRAPH", "2 - Graph")]
+        for i, (key, label) in enumerate(tabs):
+            if i > 0:
+                out.append("   ")
+            if curr_tab == key:
+                out.append(label, style="bold bright_white reverse")
+            else:
+                out.append(label, style="dim white")
+
+        return out
 
     # ------------------------------------------------------------------ #
     # Command input prompt

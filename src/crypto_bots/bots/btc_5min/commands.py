@@ -37,6 +37,7 @@ class CommandInput:
         self._commands: Queue[str] = Queue()
         self._thread: threading.Thread | None = None
         self._running = False
+        self._cli_active = False
         self._old_settings: list[Any] | None = None
 
     # -- lifecycle -----------------------------------------------------------
@@ -84,6 +85,10 @@ class CommandInput:
         except Empty:
             return None
 
+    def is_active(self) -> bool:
+        """Return True if the CLI is active (accepting text input)."""
+        return self._cli_active
+
     # -- internals -----------------------------------------------------------
 
     def _read_loop(self) -> None:
@@ -95,24 +100,47 @@ class CommandInput:
                 ch = sys.stdin.read(1)
                 if not ch:
                     continue
+
+                # Navigation keys (only when CLI is inactive)
+                if not self._cli_active and not self._buffer:
+                    if ch == "1":
+                        self._commands.put("_NAV:MAIN")
+                        continue
+                    elif ch == "2":
+                        self._commands.put("_NAV:GRAPH")
+                        continue
+
                 if ch in ("\n", "\r"):
+                    if not self._cli_active:
+                        self._cli_active = True
+                        continue
+
                     line = self._buffer.strip()
                     if line:
                         self._commands.put(line)
                     self._buffer = ""
-                elif ch in ("\x7f", "\x08"):  # backspace / delete
-                    self._buffer = self._buffer[:-1]
+                    self._cli_active = False
                 elif ch == "\x1b":
+                    # Escape key: cancel CLI if active
+                    if self._cli_active:
+                        self._buffer = ""
+                        self._cli_active = False
+                        continue
+
                     # Consume escape sequences (arrow keys etc.) so they
                     # don't leak into the buffer.
                     while select.select([sys.stdin], [], [], 0.02)[0]:
                         sys.stdin.read(1)
+                elif ch in ("\x7f", "\x08"):  # backspace / delete
+                    if self._cli_active:
+                        self._buffer = self._buffer[:-1]
                 elif ch == "\x03":  # Ctrl+C — let signal handler deal with it
                     import signal as _sig
 
                     _sig.raise_signal(_sig.SIGINT)
                 elif ch.isprintable():
-                    self._buffer += ch
+                    if self._cli_active:
+                        self._buffer += ch
             except Exception:
                 break
 

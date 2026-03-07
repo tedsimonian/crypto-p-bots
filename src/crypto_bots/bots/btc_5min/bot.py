@@ -125,6 +125,9 @@ class BTC5MinBot(BaseBot):
         self._last_error_str: str = ""
         self._error_backoff: float = 0.0  # seconds to sleep before next iteration
 
+        # GUI State
+        self._current_tab: str = "MAIN"
+
     def setup(self) -> None:
         # Check internet connectivity before proceeding
         self._check_internet_connectivity()
@@ -581,6 +584,13 @@ class BTC5MinBot(BaseBot):
             return
         cmd = self.command_input.poll()
         if cmd is not None:
+            if cmd == "_NAV:MAIN":
+                self._current_tab = "MAIN"
+                return
+            if cmd == "_NAV:GRAPH":
+                self._current_tab = "GRAPH"
+                return
+
             self.console.info(f"> {cmd}")
             self.command_executor.execute(cmd)
 
@@ -2550,7 +2560,10 @@ class BTC5MinBot(BaseBot):
             "trades_today": len(all_trades),
             "balance": balance,
             "analysis_entries": analysis_entries,
-            "log_entries": self.console.get_recent_logs(30),
+            # GUI state
+            "current_tab": self._current_tab,
+            "command_input_active": self.command_input.is_active() if self.command_input else False,
+            "command_input": self.command_input,
             # Feed objects for 4fps real-time reads in DynamicStatusLine
             "polymarket_feed": self.polymarket_feed,
             "crypto_feed": self.crypto_feed,
