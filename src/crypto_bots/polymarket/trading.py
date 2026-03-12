@@ -13,7 +13,7 @@ from crypto_bots.core.console import BotConsole
 from crypto_bots.core.exceptions import TradingError
 from crypto_bots.core.models import BalanceInfo, MarketInfo, OrderResponse, Position, Trade
 from crypto_bots.core.rate_limiter import ORDER_LIMITER, RateLimiter
-from crypto_bots.core.utils import safe_float
+from crypto_bots.core.utils import safe_float, retry_with_backoff
 
 
 BUY = "BUY"
@@ -248,6 +248,7 @@ class OrderManager:
         """Return all live trades executed so far."""
         return list(self._trades)
 
+    @retry_with_backoff(exceptions=(PolyApiException,))
     def cancel_all_orders(self) -> None:
         self._wait_for_rate_limit()
         try:
@@ -255,6 +256,7 @@ class OrderManager:
         except PolyApiException as exc:
             raise self._translate_api_error(exc, "cancel all open orders") from exc
 
+    @retry_with_backoff(exceptions=(PolyApiException,))
     def cancel_market_orders(self, market: MarketInfo) -> None:
         self._wait_for_rate_limit()
         try:
@@ -264,6 +266,7 @@ class OrderManager:
                 exc, "cancel orders for this market"
             ) from exc
 
+    @retry_with_backoff(exceptions=(PolyApiException,))
     def get_open_orders(self) -> list[OrderResponse]:
         self._wait_for_rate_limit()
         try:
@@ -272,6 +275,7 @@ class OrderManager:
         except PolyApiException as exc:
             raise self._translate_api_error(exc, "load open orders") from exc
 
+    @retry_with_backoff(exceptions=(PolyApiException,))
     def get_balance(self) -> BalanceInfo:
         self._wait_for_rate_limit()
         try:
@@ -370,6 +374,7 @@ class OrderManager:
 
         ORDER_LIMITER.wait_if_needed()
 
+    @retry_with_backoff(exceptions=(PolyApiException,))
     def _calculate_market_price(self, token_id: str, side: str, amount: float) -> float:
         self._wait_for_rate_limit()
         try:
@@ -389,6 +394,7 @@ class OrderManager:
             raise TradingError("The exchange returned an invalid order price.")
         return float(price)
 
+    @retry_with_backoff(exceptions=(PolyApiException, TradingError))
     def _post_fok_order(
         self,
         token_id: str,
@@ -531,6 +537,7 @@ class OrderManager:
         except Exception:
             pass  # Fire-and-forget: never block order execution
 
+    @retry_with_backoff(exceptions=(PolyApiException,))
     def _find_matching_open_order(
         self,
         token_id: str,
@@ -594,27 +601,37 @@ class OrderManager:
 
         if status == 401:
             return TradingError(
-                "Your trading session expired. Please reconnect your wallet."
+                "Your trading session expired. Please reconnect your wallet.",
+                status_code=status,
             )
         if status == 403:
             return TradingError(
-                "This account is not allowed to place that trade right now."
+                "This account is not allowed to place that trade right now.",
+                status_code=status,
             )
         if status == 429:
             return TradingError(
-                "Too many requests hit the exchange. Please slow down briefly."
+                "Too many requests hit the exchange. Please slow down briefly.",
+                status_code=status,
             )
         if status == 400 and "balance" in detail_text.lower():
-            return TradingError("You do not have enough balance to place this trade.")
+            return TradingError(
+                "You do not have enough balance to place this trade.",
+                status_code=status,
+            )
         if status is None:
             return TradingError(
                 "The exchange timed out before confirming the request. "
-                "We checked for duplicates before retrying to avoid double fills."
+                "We checked for duplicates before retrying to avoid double fills.",
+                status_code=None,
             )
 
         if detail_text:
-            return TradingError(f"I could not {action}: {detail_text}")
-        return TradingError(f"I could not {action}. Please try again in a few seconds.")
+            return TradingError(f"I could not {action}: {detail_text}", status_code=status)
+        return TradingError(
+            f"I could not {action}. Please try again in a few seconds.",
+            status_code=status,
+        )
 
 
 

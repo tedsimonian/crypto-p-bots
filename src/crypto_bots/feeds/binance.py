@@ -7,10 +7,12 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from binance import Client, ThreadedWebsocketManager
+from binance.exceptions import BinanceAPIException
 
 from crypto_bots.core.console import BotConsole
 from crypto_bots.core.models import CandleData
 from crypto_bots.feeds.base import BaseFeed
+from crypto_bots.core.utils import retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +82,7 @@ class BinanceFeed(BaseFeed):
             candles = list(self._candles)
             return candles[-count:]
 
+    @retry_with_backoff(exceptions=(BinanceAPIException,))
     def _preload_history(self) -> None:
         """Load historical candles via Binance REST API.
 

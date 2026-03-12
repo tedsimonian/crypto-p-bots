@@ -4,6 +4,10 @@
 class BotError(Exception):
     """Base exception for all bot errors."""
 
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
     @property
     def user_message(self) -> str:
         """Return a user-friendly message."""
@@ -37,5 +41,3 @@ class TradingError(BotError):
     def user_message(self) -> str:
         """Return a user-friendly message."""
         return f"Trading operation failed: {self.args[0] if self.args else 'Unknown error'}"
-
-

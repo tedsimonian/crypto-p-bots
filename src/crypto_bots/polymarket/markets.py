@@ -19,6 +19,7 @@ from crypto_bots.core.console import BotConsole
 from crypto_bots.core.models import MarketInfo
 from crypto_bots.core.rate_limiter import GAMMA_LIMITER
 from crypto_bots.core.constants import BTC_5MIN_SLUG_PREFIX
+from crypto_bots.core.utils import retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,7 @@ class MarketDiscovery:
                 return market
         return None
 
+    @retry_with_backoff(exceptions=(requests.RequestException,))
     def get_market_details(self, condition_id: str) -> MarketInfo:
         """Fetch full market info for a single condition from the Gamma API."""
         GAMMA_LIMITER.wait_if_needed()
@@ -143,6 +145,7 @@ class MarketDiscovery:
     # Internal
     # ------------------------------------------------------------------
 
+    @retry_with_backoff(exceptions=(requests.RequestException,))
     def _fetch_market_by_slug(self, slug: str) -> Optional[MarketInfo]:
         """Query Gamma API for a specific market by slug."""
         GAMMA_LIMITER.wait_if_needed()
