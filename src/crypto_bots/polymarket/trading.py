@@ -598,7 +598,7 @@ class OrderManager:
             )
         if status == 403:
             return TradingError(
-                "This account is not allowed to place that trade right now."
+                f"This account is not allowed to place that trade right now.: {details}"
             )
         if status == 429:
             return TradingError(
