@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "crypto-p-bots"
-version = "0.1.1"
+version = "0.2.0"
 description = "Multi-bot Python framework for cryptocurrency trading and analysis"
 requires-python = ">=3.12"
 dependencies = [
@@ -23,3 +23,23 @@ crypto-bot = "crypto_bots.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/crypto_bots"]
+
+[dependency-groups]
+dev = [
+    "python-semantic-release>=9.21.1",
+]
+
+[tool.semantic_release]
+version_toml = ["pyproject.toml:project.version"]
+branch = "main"
+commit_message = "chore(release): v{version}"
+tag_format = "v{version}"
+
+[tool.semantic_release.changelog]
+changelog_file = "CHANGELOG.md"
+
+[tool.semantic_release.commit_parser_options]
+allowed_tags = ["feat", "fix", "refactor", "perf", "chore", "docs"]
+minor_tags = ["feat"]
+patch_tags = ["fix", "perf"]
+major_on_zero = false

@@ -3,102 +3,62 @@
 
 ## v0.2.0 (2026-03-15)
 
-### Breaking Changes
-
-- **cli**: Consolidate 25 CLI flags down to 10
-
-  The CLI was a wall of options that required deep domain knowledge to use.
-  Simplified to 10 flags across 4 panels (General, Position Sizing, Take Profit,
-  Stop Loss) with intuitive short flags and no case-sensitive pairs.
-
-  **New CLI flags:**
-
-  | Flag | Short | Default | Description |
-  |---|---|---|---|
-  | `--paper` | `-p` | off | Paper trading mode |
-  | `--verbose` | `-v` | off | Debug output |
-  | `--risk` | `-r` | 2.0 | Risk % per trade |
-  | `--min-position` | `-m` | 1.0 | Position floor ($) |
-  | `--max-position` | `-M` | 100.0 | Position cap ($) |
-  | `--min-balance` | `-b` | 50.0 | Balance floor (% of peak) |
-  | `--take-profit` | `-t` | off | Enable trailing TP |
-  | `--trailing-tp` | | 5.0 | TP pullback % |
-  | `--stop-loss` | `-s` | off | Enable trailing SL |
-  | `--trailing-sl` | | 5.0 | SL pullback % |
-
-  **Removed flags** (15): `--amount`, `--risk-pct`, `--reinvest-pct`, `--min-edge`,
-  `--trailing-stop-loss`, `--trailing-stop-win`, `--per-position-stop`,
-  `--hard-loss-pct`, `--hard-loss-usd`, `--min-balance-pct`, `--max-order-failures`,
-  `--hold-exit-loss`, `--hold-exit-time`, `--take-profit-ceiling`,
-  `--take-profit-final`, `--take-profit-partial`, `--trailing-take-profit`,
-  `--tp-cooldown`, `--poll-interval`.
-
-  **Renamed**: `--amount` → `--min-position`, `--risk-pct` → `--risk`.
-
-  **Behavioral changes**:
-  - `--take-profit` and `--stop-loss` are now boolean toggles (were percentages).
-  - Risk-based sizing is always active (was optional). `--risk 2` is the default.
-  - `--min-balance` now defaults to 50% of peak (was disabled).
-
-- **config**: Remove `envvar=` bindings from all CLI flags
-
-  CLI flags are now CLI-only. Previously they could be set via environment
-  variables (e.g. `PAPER_MODE=true`). This dual-path caused confusion about
-  which source took precedence. Now the boundary is clean: CLI flags for
-  runtime, `.env` for infrastructure and tuning.
-
-- **config**: Remove 13 environment variables
-
-  These settings are now frozen at their internal defaults and cannot be
-  configured. The bot logic still uses them, but they are no longer
-  user-facing.
-
-  Removed: `PROFIT_REINVEST_PCT`, `PER_POSITION_STOP_LOSS_PCT`,
-  `TRAILING_STOP_WIN_PCT`, `HARD_LOSS_LIMIT_PCT`, `HARD_LOSS_LIMIT_USD`,
-  `MIN_BALANCE`, `HOLD_EXIT_LOSS_PCT`, `HOLD_EXIT_TIME_THRESHOLD`,
-  `TAKE_PROFIT_PCT`, `TAKE_PROFIT_PCT_FINAL`, `TAKE_PROFIT_PARTIAL_PCT`,
-  `TAKE_PROFIT_PRICE_CEILING`, `TP_COOLDOWN_SECONDS`.
-
-  Also removed CLI-mapped env vars: `PAPER_MODE`, `VERBOSE`, `RISK_PCT`,
-  `MIN_POSITION`, `MAX_POSITION`, `MIN_BALANCE_PCT`, `TAKE_PROFIT`,
-  `TRAILING_TAKE_PROFIT_PCT`, `STOP_LOSS`, `TRAILING_STOP_LOSS_PCT`.
-
-### Features
-
-- **config**: Make previously hardcoded strategy parameters env-configurable
-
-  10 internal settings that were compile-time constants can now be tuned via
-  environment variables: `VOL_REGIME_LOOKBACK_SECONDS`, `VOL_HIGH_THRESHOLD`,
-  `VOL_LOW_THRESHOLD`, `DAMPENING_RSI_DISTANCE_BASE`, `DAMPENING_RSI_DISTANCE_MAX`,
-  `MOMENTUM_GATE_BASE`, `PAPER_FAILURE_RATE`, `PAPER_LATENCY_MIN_MS`,
-  `PAPER_LATENCY_MAX_MS`, `PAPER_FEE_PCT`.
-
-## v0.1.1 (2026-03-06)
-
 ### Bug Fixes
 
-- **logger**: Add forward-only schema migration for existing SQLite databases
+- **bot,logger**: Add schema migration and circuit breaker for trading loop
+  ([`dfe1d4c`](https://github.com/tedsimonian/crypto-p-bots/commit/dfe1d4c5622dd8ac636fe28ea337e4ef598c8a50))
 
-  `CREATE TABLE IF NOT EXISTS` silently skips tables that already exist, so columns
-  added after initial creation (e.g. `realized_vol_60s`, `realized_vol_300s`,
-  `vol_regime`) were never picked up by the live database. This caused an infinite
-  crash loop: `table btc5min_ticks has no column named realized_vol_60s`.
+The live database was missing volatility columns (realized_vol_60s, realized_vol_300s, vol_regime)
+  because CREATE TABLE IF NOT EXISTS doesn't modify existing tables. This caused an infinite crash
+  loop with no backoff.
 
-  Add `_migrate_tables()` that runs on every `TradeLogger` init — introspects each
-  table with `PRAGMA table_info`, diffs against the expected schema, and issues
-  `ALTER TABLE ADD COLUMN` for any missing columns. Preserves all existing data.
+- Add _migrate_tables() to TradeLogger that introspects columns via PRAGMA table_info and issues
+  ALTER TABLE ADD COLUMN for any missing - Add circuit breaker: consecutive error tracking,
+  exponential backoff (1s-30s), fatal error shutdown (3x for schema errors, 20x generic) - Bump
+  version to 0.1.1
 
-- **bot**: Add circuit breaker to trading loop error handler
+- **trading**: Add order retry with backoff, per-endpoint rate limits, and realistic paper slippage
+  ([`09ab9ef`](https://github.com/tedsimonian/crypto-p-bots/commit/09ab9ef6b5913d9b3920a807e0a5cc4cffc5e481))
 
-  The trading loop's bare `except Exception` caught all errors and retried
-  immediately with no backoff, no retry counter, and no escalation. For
-  non-transient errors (schema mismatch, import failures) this created an
-  infinite retry loop spamming logs every ~1 second.
+Add exponential backoff retry (5 attempts, jitter) for order placement with retryable/non-retryable
+  status classification. Replace blanket rate limiter with DualWindowRateLimiter matching
+  Polymarket's actual burst+sustained limits per endpoint. Paper trading now uses dynamic
+  orderbook-based slippage, latency drift, and execution logging.
 
-  Add consecutive error tracking, exponential backoff (1s → 30s cap), fatal
-  error detection (schema/import/syntax errors shut down after 3 repeats),
-  and a generic cap (any error repeated 20x triggers graceful shutdown).
-  Successful iterations reset all counters.
+Sell orders changed from FOK to FAK for better partial fill behavior. TradeLogger passed to
+  PaperTradingEngine at init time for event capture.
+
+### Chores
+
+- Add semantic-release config and update changelog for v0.2.0
+  ([`bec682f`](https://github.com/tedsimonian/crypto-p-bots/commit/bec682f52f68fdc4368904c57a337ab664299f36))
+
+- Bump version of crypto-p-bots to 0.1.1
+  ([`9080f6e`](https://github.com/tedsimonian/crypto-p-bots/commit/9080f6ec5b5a1018d292a819bb91bd1de4a16e3a))
+
+- Gitignore entire trade_logs/ directory
+  ([`d781e7a`](https://github.com/tedsimonian/crypto-p-bots/commit/d781e7a9d7c342a9f95862c57670de8f5acd4006))
+
+- Remove obsolete boulder.json and volatile-markets-paper-gap-ml.md files
+  ([`b527435`](https://github.com/tedsimonian/crypto-p-bots/commit/b527435ee48ed0c97219a89a7af3c2252ce23371))
+
+### Refactoring
+
+- **cli**: Consolidate 25 CLI flags to 10 with clean env separation
+  ([`8cd6d48`](https://github.com/tedsimonian/crypto-p-bots/commit/8cd6d489e7e00a1eff8b3e9bc34e19884c3e4399))
+
+Simplify the CLI from 25 options to 10 across 4 panels (General, Position Sizing, Take Profit, Stop
+  Loss). Remove envvar= bindings so CLI flags are CLI-only. Remove 13 env vars for settings now
+  frozen at defaults. Make 10 previously hardcoded strategy params env-configurable.
+
+BREAKING CHANGE: CLI flags renamed/removed, env var bindings removed, default values changed
+  (risk=2%, max-position=$100, min-balance=50%).
+
+### Breaking Changes
+
+- **cli**: Cli flags renamed/removed, env var bindings removed, default values changed (risk=2%,
+  max-position=$100, min-balance=50%).
+
 
 ## v0.1.0 (2026-03-06)
 
