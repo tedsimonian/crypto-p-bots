@@ -951,18 +951,17 @@ class BTC5MinBot(BaseBot):
             btc = self.feed.get_current_price()
         indicators["close"] = btc
 
-        # Window position score (RSI-like 0-100 scale).
-        # 50 = at beat price, >50 = above, <50 = below.
-        # Each ~0.33% from beat = 50 points (so ±0.66% saturates at 0/100).
-        # Previous 500x multiplier was too aggressive — a mere 0.1% BTC move
-        # ($67 on $67k) slammed RSI to 0/100 and killed position_factor for
-        # 50%+ of the market window.  150x allows normal BTC volatility
-        # (±$200 / ±0.3%) to produce meaningful RSI readings (20-80) while
-        # still dampening at genuine extremes (>0.5% moves).
-        beat = self.current_market_entry_price
-        if beat and beat > 0 and btc > 0:
-            pct_from_beat = ((btc - beat) / beat) * 100.0
-            indicators["rsi_14"] = max(0.0, min(100.0, 50.0 + pct_from_beat * 150.0))
+        # Momentum score (0-100): derived from actual BTC price velocity
+        # over the last 60s rather than a static distance-from-beat proxy.
+        # 50 = neutral, >50 = upward momentum, <50 = downward momentum.
+        # Uses ROC (already computed below) to build a grounded momentum
+        # reading: ±0.10% move → score ~65/35, ±0.25%+ saturates at 0/100.
+        roc_pct = indicators.get("roc_5", 0.0)
+        if self.crypto_feed is not None and self.crypto_feed.has_data:
+            roc_pct = self.crypto_feed.get_price_change_pct(60.0)
+        # Scale: 0.25% move maps to ±50 points on the score
+        rsi_from_roc = max(0.0, min(100.0, 50.0 + roc_pct * 200.0))
+        indicators["rsi_14"] = rsi_from_roc
 
         # Short-term and long-term BTC price averages within the window.
         if self.crypto_feed is not None and self.crypto_feed.has_data:
@@ -1239,12 +1238,8 @@ class BTC5MinBot(BaseBot):
         decision: StrategyDecision,
         target_dir: str,
     ) -> bool:
-        now_mono = time.monotonic()
-        if now_mono - self._last_order_time < 10.0:
-            return False
-
         dir_buys = self._market_buy_count.get(target_dir, 0)
-        if dir_buys >= 3:
+        if dir_buys >= 1:
             return False
 
         if target_dir in self._stopped_out_directions:
@@ -1284,7 +1279,16 @@ class BTC5MinBot(BaseBot):
         if not self._balance_above_floor():
             return False
 
+        if not self._liquidity_sufficient(target_dir):
+            return False
+
         return True
+
+    def _liquidity_sufficient(self, target_dir: str) -> bool:
+        available_depth = self.last_orderbook_metrics.get("ask_depth", 0.0)
+        if available_depth <= 0:
+            return True
+        return available_depth >= 5.0 * self.settings.trade_amount
 
     def _place_buy_up(self, market: MarketInfo, amount: float) -> None:
         if isinstance(self.execution_engine, PaperTradingEngine):
@@ -1598,7 +1602,12 @@ class BTC5MinBot(BaseBot):
     # ------------------------------------------------------------------
 
     def _check_per_position_stops(self, market: MarketInfo, live: Live) -> None:
-        """Sell any individual position whose loss exceeds the per-position stop."""
+        """Sell any individual position whose loss exceeds the per-position stop.
+
+        Deep-value entries (entry < $0.35) are exempt — their max downside
+        is already capped (risk $0.35 to gain $0.65) and a per-position
+        stop would prematurely exit positions that could resolve to $1.00.
+        """
         threshold = 20.0
 
         positions = self._positions_for_market(market)
@@ -1607,6 +1616,10 @@ class BTC5MinBot(BaseBot):
 
         threshold_frac = threshold / 100.0
         for pos in positions:
+            # Skip cheap entries — let them ride to binary resolution.
+            if pos.entry_price < 0.35:
+                continue
+
             if pos.direction == "UP":
                 current_price = self.last_market_odds.get("up_probability", 0.5)
             else:
@@ -1723,6 +1736,10 @@ class BTC5MinBot(BaseBot):
         tp1_frac: float,
         effective_tp1: float,
     ) -> None:
+        # Deep-value entries ride to binary resolution ($0 or $1).
+        if pos.entry_price < 0.30:
+            return
+
         if pos.direction == "UP":
             current_price = self.last_market_odds.get("up_probability", 0.5)
         else:
@@ -1927,6 +1944,9 @@ class BTC5MinBot(BaseBot):
         time_threshold = 120
 
         for pos in positions:
+            if pos.entry_price < 0.30:
+                continue
+
             if pos.direction == "UP":
                 current_price = self.last_market_odds.get("up_probability", 0.5)
             else:
@@ -2005,10 +2025,6 @@ class BTC5MinBot(BaseBot):
         state = self._signal_state
         came_from = self._signal_confirming_from
 
-        # HIGH vol bypass: skip confirmation, act immediately
-        if self._vol_context and self._vol_context.regime == VolatilityRegime.HIGH:
-            return decision
-
         hold_decision = StrategyDecision(
             action="HOLD",
             edge=decision.edge,
@@ -2079,6 +2095,9 @@ class BTC5MinBot(BaseBot):
         """Exit-only mode: sell any position currently at a loss (current < entry)."""
         positions = self._positions_for_market(market)
         for pos in positions:
+            if pos.entry_price < 0.30:
+                continue
+
             if pos.direction == "UP":
                 current_price = self.last_market_odds.get("up_probability", 0.5)
             else:
