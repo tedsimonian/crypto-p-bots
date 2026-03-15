@@ -2441,6 +2441,8 @@ class BTC5MinBot(BaseBot):
                 "poll_interval": self.settings.poll_interval,
             },
             "command_input": self.command_input,
+            "polymarket_feed": self.polymarket_feed,
+            "crypto_feed": self.crypto_feed,
         }
 
     def _get_btc_price_data(self) -> tuple[float, float]:

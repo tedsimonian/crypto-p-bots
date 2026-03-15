@@ -73,9 +73,20 @@ class DynamicStatusLine:
         yield from text.__rich_console__(console, options)
 
     def _live_btc_data(self) -> tuple[float, float]:
+        feed = self._s.get("crypto_feed")
+        if feed is not None:
+            price = feed.get_current_price()
+            if price > 0:
+                return price, feed.get_price_change_pct(300.0)
         return self._s.get("btc_price", 0.0), self._s.get("price_change_5min", 0.0)
 
     def _live_token_prices(self) -> tuple[float, float]:
+        feed = self._s.get("polymarket_feed")
+        if feed is not None:
+            up = feed.get_up_price()
+            dn = feed.get_down_price()
+            if up > 0:
+                return up, dn if dn > 0 else 1.0 - up
         return self._s.get("up_price", 0.0), self._s.get("down_price", 0.0)
 
     def _render_status_row(
@@ -242,8 +253,15 @@ class DynamicPositionsTable:
         open_positions = self._s.get("positions", [])
         closed_positions = self._s.get("closed_positions", [])
 
-        live_up = self._s.get("up_price", 0.0)
-        live_dn = self._s.get("down_price", 0.0)
+        feed = self._s.get("polymarket_feed")
+        if feed is not None:
+            live_up = feed.get_up_price()
+            live_dn = feed.get_down_price()
+            if live_up > 0 and live_dn <= 0:
+                live_dn = 1.0 - live_up
+        else:
+            live_up = self._s.get("up_price", 0.0)
+            live_dn = self._s.get("down_price", 0.0)
 
         tbl = Table(
             show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
