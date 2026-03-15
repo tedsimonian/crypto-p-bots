@@ -84,6 +84,11 @@ class PolymarketFeed:
         self._last_trade_size: float = 0.0
         self._last_price_update: float = 0.0  # monotonic timestamp of last price event
 
+        # Last-known-good prices — survive transient zeros / gaps.
+        # Never reset to 0; only overwritten by a valid computed price.
+        self._last_good_up_price: float = 0.0
+        self._last_good_dn_price: float = 0.0
+
         # Re-subscribe failure tracking — force reconnect after N failures
         self._resubscribe_failures: int = 0
         self._msg_count: int = 0  # total WS messages received (diagnostic)
@@ -284,24 +289,32 @@ class PolymarketFeed:
     def get_up_price(self) -> float:
         """Midpoint price for the YES (UP) token."""
         with self._lock:
+            price = 0.0
             if self._best_bid_yes > 0 and self._best_ask_yes > 0:
-                return (self._best_bid_yes + self._best_ask_yes) / 2
-            if self._best_ask_yes > 0:
-                return self._best_ask_yes
-            if self._best_bid_yes > 0:
-                return self._best_bid_yes
-            return 0.0
+                price = (self._best_bid_yes + self._best_ask_yes) / 2
+            elif self._best_ask_yes > 0:
+                price = self._best_ask_yes
+            elif self._best_bid_yes > 0:
+                price = self._best_bid_yes
+            if price > 0:
+                self._last_good_up_price = price
+                return price
+            return self._last_good_up_price
 
     def get_down_price(self) -> float:
         """Midpoint price for the NO (DOWN) token."""
         with self._lock:
+            price = 0.0
             if self._best_bid_no > 0 and self._best_ask_no > 0:
-                return (self._best_bid_no + self._best_ask_no) / 2
-            if self._best_ask_no > 0:
-                return self._best_ask_no
-            if self._best_bid_no > 0:
-                return self._best_bid_no
-            return 0.0
+                price = (self._best_bid_no + self._best_ask_no) / 2
+            elif self._best_ask_no > 0:
+                price = self._best_ask_no
+            elif self._best_bid_no > 0:
+                price = self._best_bid_no
+            if price > 0:
+                self._last_good_dn_price = price
+                return price
+            return self._last_good_dn_price
 
     def price_data_age(self) -> float:
         """Seconds since the last price update from the WebSocket.
@@ -556,13 +569,17 @@ class PolymarketFeed:
         best_ask = safe_float(data.get("best_ask"))
         with self._lock:
             if asset_id == self._token_id_yes:
-                self._best_bid_yes = best_bid
-                self._best_ask_yes = best_ask
+                if best_bid > 0:
+                    self._best_bid_yes = best_bid
+                if best_ask > 0:
+                    self._best_ask_yes = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
             elif asset_id == self._token_id_no:
-                self._best_bid_no = best_bid
-                self._best_ask_no = best_ask
+                if best_bid > 0:
+                    self._best_bid_no = best_bid
+                if best_ask > 0:
+                    self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
         # Fire callback outside the lock

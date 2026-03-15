@@ -279,7 +279,7 @@ class BTC5MinBot(BaseBot):
             with Live(
                 self.dashboard.render(self._build_dashboard_state()),
                 console=self.console.console,
-                refresh_per_second=4,
+                refresh_per_second=2,
             ) as live:
                 self._run_market_loop(live)
             self.console.resume_prints()
@@ -463,19 +463,13 @@ class BTC5MinBot(BaseBot):
         """Run time-based periodic tasks that don't need every event.
 
         Called on every loop iteration (event or heartbeat).  Each task
-        checks its own cadence internally.  Dashboard state is rebuilt
-        every 2s (between rebuilds, Rich Live auto-refreshes Dynamic*
-        classes at 4fps using live feed data).
+        checks its own cadence internally.
         """
         elapsed = now - self._last_periodic_check
 
-        # Commands: poll every iteration (~1 s heartbeat or faster on events)
         self._poll_commands()
 
-        # Dashboard: rebuild state every 2s to pick up trades/positions/logs.
-        # Between rebuilds, Rich Live auto-refreshes at 4fps — DynamicStatusLine
-        # and DynamicPositionsTable read live prices at render time.
-        if now - self._last_dashboard_rebuild >= 2.0:
+        if now - self._last_dashboard_rebuild >= 0.25:
             self._update_dashboard(live)
             self._last_dashboard_rebuild = now
 
@@ -2376,6 +2370,15 @@ class BTC5MinBot(BaseBot):
         btc_price, price_change_5min = self._get_btc_price_data()
         up_price = self.last_market_odds.get("up_probability", 0.0)
         down_price = self.last_market_odds.get("down_probability", 0.0)
+        if self.polymarket_feed is not None:
+            ws_up = self.polymarket_feed.get_up_price()
+            ws_dn = self.polymarket_feed.get_down_price()
+            if ws_up > 0:
+                up_price = ws_up
+            if ws_dn > 0:
+                down_price = ws_dn
+            elif ws_up > 0:
+                down_price = 1.0 - ws_up
 
         (
             positions,
@@ -2424,13 +2427,6 @@ class BTC5MinBot(BaseBot):
             "balance": balance,
             "analysis_entries": analysis_entries,
             "log_entries": self.console.get_recent_logs(30),
-            # Feed objects for 4fps real-time reads in DynamicStatusLine
-            "polymarket_feed": self.polymarket_feed,
-            "crypto_feed": self.crypto_feed,
-            "binance_feed": self.feed,
-            # Strategy + orderbook state for 4fps live signal recomputation
-            "strategy": self.strategy,
-            "last_orderbook_metrics": self.last_orderbook_metrics,
             "config": {
                 "paper_mode": self.settings.paper_mode,
                 "trade_amount": self.settings.trade_amount,
