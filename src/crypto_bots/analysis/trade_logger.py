@@ -219,12 +219,16 @@ class TradeLogger:
     ) -> int:
         """Start a new session. Returns session_id."""
         with self._lock:
-            cur = self._conn.execute(
-                f"INSERT INTO {self._t('sessions')} "
-                "(started_at, paper_mode, trade_amount, max_position, min_edge, "
+            query = (
+                "INSERT INTO "
+                + self._t("sessions")
+                + " (started_at, paper_mode, trade_amount, max_position, min_edge, "
                 "take_profit_pct, take_profit_ceiling, stop_loss_pct, "
                 "hold_exit_loss_pct, starting_balance) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            cur = self._conn.execute(
+                query,
                 (
                     datetime.now().isoformat(),
                     int(paper_mode),
@@ -254,10 +258,14 @@ class TradeLogger:
         if self._session_id is None:
             return
         with self._lock:
+            query = (
+                "UPDATE "
+                + self._t("sessions")
+                + " SET ended_at=?, ending_balance=?, total_pnl=?, "
+                "total_trades=?, win_rate=? WHERE id=?"
+            )
             self._conn.execute(
-                f"UPDATE {self._t('sessions')} "
-                "SET ended_at=?, ending_balance=?, total_pnl=?, "
-                "total_trades=?, win_rate=? WHERE id=?",
+                query,
                 (
                     datetime.now().isoformat(),
                     ending_balance,
@@ -284,10 +292,14 @@ class TradeLogger:
     ) -> int:
         """Record a new market. Returns market_id."""
         with self._lock:
+            query = (
+                "INSERT INTO "
+                + self._t("markets")
+                + " (session_id, slug, question, beat_price, start_time, end_time) "
+                "VALUES (?, ?, ?, ?, ?, ?)"
+            )
             cur = self._conn.execute(
-                f"INSERT INTO {self._t('markets')} "
-                "(session_id, slug, question, beat_price, start_time, end_time) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                query,
                 (
                     self._session_id,
                     slug,
@@ -311,10 +323,8 @@ class TradeLogger:
         if self._current_market_id is None:
             return
         with self._lock:
-            self._conn.execute(
-                f"UPDATE {self._t('markets')} SET beat_price=? WHERE id=?",
-                (beat_price, self._current_market_id),
-            )
+            query = "UPDATE " + self._t("markets") + " SET beat_price=? WHERE id=?"
+            self._conn.execute(query, (beat_price, self._current_market_id))
             self._conn.commit()
 
     def end_market(
@@ -327,16 +337,20 @@ class TradeLogger:
             return
         with self._lock:
             # Auto-compute from trades table
-            row = self._conn.execute(
-                f"SELECT COALESCE(SUM(pnl), 0.0), COUNT(*) "
-                f"FROM {self._t('trades')} WHERE market_id=?",
-                (self._current_market_id,),
-            ).fetchone()
+            query = (
+                "SELECT COALESCE(SUM(pnl), 0.0), COUNT(*) "
+                "FROM " + self._t("trades") + " WHERE market_id=?"
+            )
+            row = self._conn.execute(query, (self._current_market_id,)).fetchone()
             market_pnl = row[0] if row else 0.0
             trades_count = row[1] if row else 0
+            query = (
+                "UPDATE "
+                + self._t("markets")
+                + " SET outcome=?, market_pnl=?, trades_count=? WHERE id=?"
+            )
             self._conn.execute(
-                f"UPDATE {self._t('markets')} "
-                "SET outcome=?, market_pnl=?, trades_count=? WHERE id=?",
+                query,
                 (outcome, market_pnl, trades_count, self._current_market_id),
             )
             self._conn.commit()
@@ -346,10 +360,8 @@ class TradeLogger:
         if self._current_market_id is None:
             return
         with self._lock:
-            self._conn.execute(
-                f"UPDATE {self._t('markets')} SET skipped=1 WHERE id=?",
-                (self._current_market_id,),
-            )
+            query = "UPDATE " + self._t("markets") + " SET skipped=1 WHERE id=?"
+            self._conn.execute(query, (self._current_market_id,))
             self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -379,9 +391,10 @@ class TradeLogger:
         if position_factor is not None:
             extras["position_factor"] = position_factor
         with self._lock:
-            cur = self._conn.execute(
-                f"INSERT INTO {self._t('ticks')} "
-                "(market_id, timestamp, seconds_remaining, "
+            query = (
+                "INSERT INTO "
+                + self._t("ticks")
+                + " (market_id, timestamp, seconds_remaining, "
                 "btc_price, btc_rsi, btc_roc, btc_ema_short, btc_ema_long, "
                 "up_price, down_price, "
                 "ob_imbalance, ob_spread, ob_midpoint, "
@@ -390,7 +403,10 @@ class TradeLogger:
                 "phase, action, edge, reason, "
                 "bid_depth, ask_depth, pressure_ratio, balance, position_exposure, "
                 "realized_vol_60s, realized_vol_300s, vol_regime) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            cur = self._conn.execute(
+                query,
                 (
                     self._current_market_id,
                     datetime.now().isoformat(),
@@ -453,12 +469,16 @@ class TradeLogger:
     ) -> None:
         """Log a buy or sell trade."""
         with self._lock:
-            self._conn.execute(
-                f"INSERT INTO {self._t('trades')} "
-                "(market_id, tick_id, timestamp, action, direction, "
+            query = (
+                "INSERT INTO "
+                + self._t("trades")
+                + " (market_id, tick_id, timestamp, action, direction, "
                 "shares, price, cost, pnl, balance_after, exit_reason, entry_price, "
                 "btc_price, rsi, signal_score, phase) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            self._conn.execute(
+                query,
                 (
                     self._current_market_id,
                     self._last_tick_id,
@@ -492,10 +512,14 @@ class TradeLogger:
     ) -> None:
         """Log an orderbook snapshot at a specific level (1-10)."""
         with self._lock:
+            query = (
+                "INSERT INTO "
+                + self._t("orderbook_snapshots")
+                + " (tick_id, level, bid_price, bid_size, ask_price, ask_size) "
+                "VALUES (?, ?, ?, ?, ?, ?)"
+            )
             self._conn.execute(
-                f"INSERT INTO {self._t('orderbook_snapshots')} "
-                "(tick_id, level, bid_price, bid_size, ask_price, ask_size) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                query,
                 (tick_id, level, bid_price, bid_size, ask_price, ask_size),
             )
             self._conn.commit()
@@ -509,12 +533,13 @@ class TradeLogger:
     ) -> None:
         """Log a BTC price tick."""
         with self._lock:
-            self._conn.execute(
-                f"INSERT INTO {self._t('btc_ticks')} "
-                "(market_id, timestamp, price) "
-                "VALUES (?, ?, ?)",
-                (market_id, timestamp, price),
+            query = (
+                "INSERT INTO "
+                + self._t("btc_ticks")
+                + " (market_id, timestamp, price) "
+                "VALUES (?, ?, ?)"
             )
+            self._conn.execute(query, (market_id, timestamp, price))
             self._conn.commit()
 
     def log_execution_event(
@@ -530,11 +555,24 @@ class TradeLogger:
     ) -> None:
         """Log an execution event for a trade."""
         with self._lock:
+            query = (
+                "INSERT INTO "
+                + self._t("execution_events")
+                + " (trade_id, decision_price, fill_price, latency_ms, status, "
+                "attempt_number, error_message) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+            )
             self._conn.execute(
-                f"INSERT INTO {self._t('execution_events')} "
-                "(trade_id, decision_price, fill_price, latency_ms, status, attempt_number, error_message) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (trade_id, decision_price, fill_price, latency_ms, status, attempt_number, error_message),
+                query,
+                (
+                    trade_id,
+                    decision_price,
+                    fill_price,
+                    latency_ms,
+                    status,
+                    attempt_number,
+                    error_message,
+                ),
             )
             self._conn.commit()
 

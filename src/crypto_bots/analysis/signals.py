@@ -40,23 +40,17 @@ class SignalEngine:
     ) -> StrategyDecision:
         timestamp = datetime.now()
 
-        # Primary signal: token value (buy cheap side)
         value_signal, value_note = self._value_signal(
             market_odds, time_remaining_seconds
         )
-
-        # Secondary: orderbook microstructure
         orderbook_signal, orderbook_note = self._orderbook_signal(orderbook_metrics)
-
-        # Confirmation gate: momentum (retooled — confirms value direction)
         momentum_signal, momentum_note = self._momentum_confirmation(
             indicators, market_odds, vol_context
         )
 
-        # Independent probability estimate from BTC position (RSI-like
-        # window score).  Previous version derived probability from the
-        # value signal itself, causing circular amplification: value→bias→
-        # odds→combined all reinforced the same direction.
+        # Independent probability estimate from BTC position (RSI-based).
+        # Previous version derived probability from the value signal itself,
+        # causing circular amplification: value→bias→odds→combined.
         rsi = float(indicators.get("rsi_14", 50.0))
         technical_up_probability = self._clamp(
             0.10 + 0.80 * (rsi / 100.0), minimum=0.05, maximum=0.95
@@ -65,108 +59,148 @@ class SignalEngine:
             technical_up_probability, market_odds
         )
 
-        # Phase-based entry gating
         phase, phase_note = self._entry_phase(market_odds, time_remaining_seconds)
 
-        # Weighted combination (adjust by volatility regime)
+        combined_score = self._compute_weighted_score(
+            value_signal, orderbook_signal, momentum_signal, market_signal, vol_context
+        )
+        up_price = self._get_up_price(market_odds)
+        effective_threshold = self._compute_effective_threshold(
+            combined_score, up_price
+        )
+        momentum_blocked = self._is_momentum_blocked(indicators, combined_score)
+
+        action, edge = self._decide_action(
+            phase,
+            up_price,
+            momentum_blocked,
+            combined_score,
+            effective_threshold,
+            edge_up,
+            edge_down,
+        )
+
+        return self._build_decision(
+            timestamp,
+            value_signal,
+            orderbook_signal,
+            momentum_signal,
+            market_signal,
+            value_note,
+            orderbook_note,
+            momentum_note,
+            market_note,
+            phase_note,
+            momentum_blocked,
+            combined_score,
+            effective_threshold,
+            action,
+            edge,
+        )
+
+    # ------------------------------------------------------------------
+    # evaluate() sub-steps
+    # ------------------------------------------------------------------
+
+    def _compute_weighted_score(
+        self,
+        value_signal: float,
+        orderbook_signal: float,
+        momentum_signal: float,
+        market_signal: float,
+        vol_context: VolatilityContext | None,
+    ) -> float:
         if vol_context and vol_context.regime == VolatilityRegime.HIGH:
-            # HIGH volatility: reduce value, increase orderbook weight
-            combined_score = (
+            score = (
                 0.30 * value_signal
                 + 0.35 * orderbook_signal
                 + self.MOMENTUM_WEIGHT * momentum_signal
                 + self.ODDS_WEIGHT * market_signal
             )
         else:
-            # NORMAL/LOW volatility: standard weights
-            combined_score = (
+            score = (
                 self.VALUE_WEIGHT * value_signal
                 + self.ORDERBOOK_WEIGHT * orderbook_signal
                 + self.MOMENTUM_WEIGHT * momentum_signal
                 + self.ODDS_WEIGHT * market_signal
             )
-        combined_score = self._clamp(combined_score)
+        return self._clamp(score)
 
-        # Position-based dampening: when BTC is far from beat, token
-        # pricing reflects fundamental probability.  Contrarian value
-        # buys become progressively riskier because the cheap token is
-        # cheap for a REASON (BTC is strongly directional).
-        # Scale thresholds by volatility: wider ranges in high vol.
-        dampening_scale = vol_context.dampening_scale if vol_context else 1.0
-        rsi_distance = abs(rsi - 50.0)
-        threshold_start = 20.0 * dampening_scale
-        threshold_moderate = 30.0 * dampening_scale
-        threshold_strong = 40.0 * dampening_scale
-        
-        if rsi_distance <= threshold_start:
-            position_factor = 1.0
-        elif rsi_distance <= threshold_moderate:
-            position_factor = 0.5
-        elif rsi_distance <= threshold_strong:
-            position_factor = 0.15
-        else:
-            position_factor = 0.0
-
-        # Direction-dependent threshold: the token we'd BUY determines
-        # the conviction bar, not the cheapest token on either side.
-        up_price = self._get_up_price(market_odds)
+    def _compute_effective_threshold(
+        self, combined_score: float, up_price: float
+    ) -> float:
         if combined_score > 0:
-            buy_price = up_price              # buying UP
+            buy_price = up_price
         elif combined_score < 0:
-            buy_price = 1.0 - up_price        # buying DOWN
+            buy_price = 1.0 - up_price
         else:
             buy_price = 0.50
+
         if buy_price < 0.30:
-            effective_threshold = 0.10         # deep value — low bar
-        elif buy_price < 0.40:
-            effective_threshold = 0.15         # value zone
-        elif buy_price < 0.50:
-            effective_threshold = self.DECISION_THRESHOLD  # fair value
-        else:
-            effective_threshold = 0.40         # expensive — very high bar
+            return 0.10
+        if buy_price < 0.40:
+            return 0.15
+        if buy_price < 0.50:
+            return self.DECISION_THRESHOLD
+        return 0.40
 
-        # Hard momentum gate: block entries when BTC is moving strongly
-        # AGAINST the value direction.  In 5-minute binary markets,
-        # fighting a >0.10% per-minute trend is a knife-catch —
-        # the cheap token is cheap because BTC is running away from beat.
-        # Soft 20% weight was insufficient; this hard gate prevents entry.
+    def _is_momentum_blocked(
+        self, indicators: dict[str, float], combined_score: float
+    ) -> bool:
+        # Hard gate: block entries when BTC moves strongly AGAINST the
+        # value direction.  Fighting a >0.10%/min trend is a knife-catch.
         roc = float(indicators.get("roc_5", 0.0))
-        momentum_blocked = False
         if combined_score > 0 and roc < -0.10:
-            # Want to buy UP but BTC dropping hard
-            momentum_blocked = True
-        elif combined_score < 0 and roc > 0.10:
-            # Want to buy DOWN but BTC surging hard
-            momentum_blocked = True
+            return True
+        if combined_score < 0 and roc > 0.10:
+            return True
+        return False
 
-        # Phase gating: Watch/Scout restrict entries; Exit blocks all.
-        # WATCH: deep value only — token must be < $0.30 (3.3:1+ payout).
-        # SCOUT: moderate value — token must be < $0.40.
-        # Previous gate used 0.45 which let nearly everything through,
-        # causing 100% of trades to fire in WATCH phase (first 10 seconds).
+    def _decide_action(
+        self,
+        phase: str,
+        up_price: float,
+        momentum_blocked: bool,
+        combined_score: float,
+        effective_threshold: float,
+        edge_up: float,
+        edge_down: float,
+    ) -> tuple[str, float]:
         cheap_price = min(up_price, 1.0 - up_price)
-        if phase == "EXIT":
-            action = "HOLD"
-            edge = max(0.0, edge_up, edge_down)
-        elif phase == "WATCH" and cheap_price >= 0.30:
-            action = "HOLD"
-            edge = max(0.0, edge_up, edge_down)
-        elif phase == "SCOUT" and cheap_price >= 0.40:
-            action = "HOLD"
-            edge = max(0.0, edge_up, edge_down)
-        elif momentum_blocked:
-            action = "HOLD"
-            edge = max(0.0, edge_up, edge_down)
-        elif combined_score > effective_threshold:
-            action = "BUY_UP"
-            edge = max(0.0, edge_up)
-        elif combined_score < -effective_threshold:
-            action = "BUY_DOWN"
-            edge = max(0.0, edge_down)
-        else:
-            action = "HOLD"
-            edge = max(0.0, edge_up, edge_down)
+        hold_edge = max(0.0, edge_up, edge_down)
 
+        if phase == "EXIT":
+            return "HOLD", hold_edge
+        if phase == "WATCH" and cheap_price >= 0.30:
+            return "HOLD", hold_edge
+        if phase == "SCOUT" and cheap_price >= 0.40:
+            return "HOLD", hold_edge
+        if momentum_blocked:
+            return "HOLD", hold_edge
+        if combined_score > effective_threshold:
+            return "BUY_UP", max(0.0, edge_up)
+        if combined_score < -effective_threshold:
+            return "BUY_DOWN", max(0.0, edge_down)
+        return "HOLD", hold_edge
+
+    def _build_decision(
+        self,
+        timestamp: datetime,
+        value_signal: float,
+        orderbook_signal: float,
+        momentum_signal: float,
+        market_signal: float,
+        value_note: str,
+        orderbook_note: str,
+        momentum_note: str,
+        market_note: str,
+        phase_note: str,
+        momentum_blocked: bool,
+        combined_score: float,
+        effective_threshold: float,
+        action: str,
+        edge: float,
+    ) -> StrategyDecision:
         signals = [
             Signal(
                 name="token_value",
@@ -194,10 +228,10 @@ class SignalEngine:
             ),
         ]
 
-        momentum_gate_note = " [MOMENTUM BLOCKED]" if momentum_blocked else ""
+        gate_tag = " [MOMENTUM BLOCKED]" if momentum_blocked else ""
         reason = (
             f"{value_note}. {orderbook_note}. {momentum_note}. "
-            f"{market_note}. {phase_note}.{momentum_gate_note} "
+            f"{market_note}. {phase_note}.{gate_tag} "
             f"Score {combined_score:+.2f} vs threshold {effective_threshold:.2f}, "
             f"action is {action}."
         )
