@@ -23,6 +23,7 @@ class MarketInfo:
     is_active: bool
     reference_price: float = 0.0  # BTC beat price parsed from question text
 
+
 @dataclass
 class OrderRequest:
     """Request to place an order."""
@@ -85,6 +86,8 @@ class Trade:
     fee: float
     timestamp: datetime
     is_paper: bool
+    decision_price: float = 0.0
+    slippage: float = 0.0
 
     def __post_init__(self):
         """Validate trade fields."""
@@ -92,6 +95,8 @@ class Trade:
             raise ValueError(f"size must be > 0, got {self.size}")
         if self.price < 0:
             raise ValueError(f"price must be >= 0, got {self.price}")
+        if self.decision_price > 0 and self.price > 0:
+            self.slippage = abs(self.price - self.decision_price) / self.decision_price
 
 
 @dataclass

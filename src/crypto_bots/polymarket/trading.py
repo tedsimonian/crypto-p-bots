@@ -140,6 +140,7 @@ class OrderManager:
                 fee=0.0,
                 timestamp=datetime.now(tz=timezone.utc),
                 is_paper=False,
+                decision_price=decision_price or 0.0,
             )
         )
         self.console.trade_buy(
@@ -177,6 +178,7 @@ class OrderManager:
                 fee=0.0,
                 timestamp=datetime.now(tz=timezone.utc),
                 is_paper=False,
+                decision_price=decision_price or 0.0,
             )
         )
         self.console.trade_buy(
@@ -184,10 +186,13 @@ class OrderManager:
         )
         return response
 
-    def sell_position(self, position: Position) -> OrderResponse:
+    def sell_position(
+        self, position: Position, *, decision_price: float | None = None
+    ) -> OrderResponse:
         if position.size <= 0:
             raise TradingError("Position size must be greater than zero.")
 
+        dp = decision_price or position.current_price
         price = self._calculate_market_price(
             token_id=position.token_id,
             side=SELL,
@@ -228,6 +233,7 @@ class OrderManager:
                 fee=0.0,
                 timestamp=datetime.now(tz=timezone.utc),
                 is_paper=False,
+                decision_price=dp,
             )
         )
         self.console.trade_sell(
@@ -235,18 +241,25 @@ class OrderManager:
         )
         return response
 
-    def sell_partial(self, position: Position, shares_to_sell: float) -> OrderResponse:
+    def sell_partial(
+        self,
+        position: Position,
+        shares_to_sell: float,
+        *,
+        decision_price: float | None = None,
+    ) -> OrderResponse:
         """Sell *shares_to_sell* shares of a position (partial exit).
 
         If *shares_to_sell* >= position.size, delegates to sell_position().
         Otherwise sells only the requested quantity.
         """
         if shares_to_sell >= position.size:
-            return self.sell_position(position)
+            return self.sell_position(position, decision_price=decision_price)
 
         if shares_to_sell <= 0:
             raise TradingError("Shares to sell must be greater than zero.")
 
+        dp = decision_price or position.current_price
         price = self._calculate_market_price(
             token_id=position.token_id,
             side=SELL,
@@ -287,6 +300,7 @@ class OrderManager:
                 fee=0.0,
                 timestamp=datetime.now(tz=timezone.utc),
                 is_paper=False,
+                decision_price=dp,
             )
         )
         self.console.trade_sell(
