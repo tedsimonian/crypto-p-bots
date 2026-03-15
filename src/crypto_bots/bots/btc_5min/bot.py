@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import socket
 import time
 from datetime import datetime, timezone
@@ -301,11 +302,16 @@ class BTC5MinBot(BaseBot):
         periodic tasks (subscription health, commands, dashboard) on a
         time-based schedule.
         """
-        assert self.current_market is not None  # noqa: S101
-        assert self.feed is not None  # noqa: S101
-        assert self.indicator_engine is not None  # noqa: S101
-        assert self.orderbook_analyzer is not None  # noqa: S101
-        assert self.strategy is not None  # noqa: S101
+        if self.current_market is None:
+            raise RuntimeError("_run_market_loop called without current_market")
+        if self.feed is None:
+            raise RuntimeError("_run_market_loop called without feed")
+        if self.indicator_engine is None:
+            raise RuntimeError("_run_market_loop called without indicator_engine")
+        if self.orderbook_analyzer is None:
+            raise RuntimeError("_run_market_loop called without orderbook_analyzer")
+        if self.strategy is None:
+            raise RuntimeError("_run_market_loop called without strategy")
 
         # Wait for the trading window to open (dashboard ticks countdown)
         self._wait_until_window_open(live)
@@ -415,43 +421,7 @@ class BTC5MinBot(BaseBot):
                 # P2: Signal confirmation debounce
                 self.last_decision = self._apply_signal_confirmation(raw_decision)
 
-                # Log tick to SQLite (with extended columns)
-                if self.trade_logger:
-                    # Compute position dampening factor (mirrors signals.py)
-                    _rsi_dist = abs(indicators.get("rsi_14", 50.0) - 50.0)
-                    if _rsi_dist <= 20:
-                        _pos_factor = 1.0
-                    elif _rsi_dist <= 30:
-                        _pos_factor = 0.5
-                    elif _rsi_dist <= 40:
-                        _pos_factor = 0.15
-                    else:
-                        _pos_factor = 0.0
-                    # Workstream D: compute balance + position_exposure
-                    _balance = self._get_current_balance()
-                    _exposure = self._market_exposure(self.current_market)
-                    self.trade_logger.log_tick(
-                        seconds_remaining=seconds_remaining,
-                        indicators=indicators,
-                        market_odds=self.last_market_odds,
-                        orderbook_metrics=self.last_orderbook_metrics,
-                        decision_action=self.last_decision.action,
-                        decision_edge=self.last_decision.edge,
-                        decision_reason=self.last_decision.reason,
-                        signals=self.last_decision.signals,
-                        position_factor=_pos_factor,
-                        balance=_balance,
-                        position_exposure=_exposure,
-                        realized_vol_60s=self._vol_context.realized_vol_60s
-                        if self._vol_context
-                        else None,
-                        realized_vol_300s=self._vol_context.realized_vol_300s
-                        if self._vol_context
-                        else None,
-                        vol_regime=self._vol_context.regime.value
-                        if self._vol_context
-                        else None,
-                    )
+                self._log_tick(indicators, seconds_remaining)
 
                 # P4: Per-position stop loss (before trailing stops)
                 self._check_per_position_stops(self.current_market, live)
@@ -490,59 +460,8 @@ class BTC5MinBot(BaseBot):
                     self._last_error_str = ""
                     self._error_backoff = 0.0
             except Exception as exc:
-                err_msg = str(exc)
-                if err_msg == self._last_error_str:
-                    self._consecutive_error_count += 1
-                else:
-                    self._consecutive_error_count = 1
-                    self._last_error_str = err_msg
-                    self._error_backoff = 0.0
-
-                # Persistent non-transient errors (schema, import, logic)
-                # will never self-resolve — shut down after a few retries.
-                _fatal_hints = (
-                    "has no column",
-                    "no such table",
-                    "no such column",
-                    "ImportError",
-                    "SyntaxError",
-                    "TypeError",
-                )
-                _is_fatal = any(h in err_msg for h in _fatal_hints)
-
-                if _is_fatal and self._consecutive_error_count >= 3:
-                    self.console.error(
-                        f"Fatal error repeated {self._consecutive_error_count}x, "
-                        f"shutting down: {exc}"
-                    )
-                    self._shutdown_event.set()
+                if self._handle_loop_error(exc, live):
                     return
-
-                if self._consecutive_error_count >= 20:
-                    self.console.error(
-                        f"Error repeated {self._consecutive_error_count}x, "
-                        f"shutting down: {exc}"
-                    )
-                    self._shutdown_event.set()
-                    return
-
-                # Exponential backoff: 1s, 2s, 4s, … capped at 30s
-                if self._consecutive_error_count > 1:
-                    self._error_backoff = min(
-                        2 ** (self._consecutive_error_count - 1), 30.0
-                    )
-                    self.console.warning(
-                        f"Trading loop error ({self._consecutive_error_count}x, "
-                        f"backoff {self._error_backoff:.0f}s): {exc}"
-                    )
-                    time.sleep(self._error_backoff)
-                else:
-                    self.console.warning(f"Trading loop error (will retry): {exc}")
-
-                try:
-                    self._update_dashboard(live)
-                except Exception:
-                    pass  # dashboard render failed too, skip this frame
 
     def _run_periodic_tasks(self, live: Live, now: float) -> None:
         """Run time-based periodic tasks that don't need every event.
@@ -570,6 +489,108 @@ class BTC5MinBot(BaseBot):
             self._ensure_ws_subscription()
             # Hard loss limit (balance check)
             self._check_hard_loss_limit()
+
+    # ------------------------------------------------------------------
+    # _run_market_loop helpers
+    # ------------------------------------------------------------------
+
+    def _log_tick(self, indicators: dict[str, float], seconds_remaining: int) -> None:
+        if (
+            not self.trade_logger
+            or self.current_market is None
+            or self.last_decision is None
+        ):
+            return
+        _rsi_dist = abs(indicators.get("rsi_14", 50.0) - 50.0)
+        if _rsi_dist <= 20:
+            _pos_factor = 1.0
+        elif _rsi_dist <= 30:
+            _pos_factor = 0.5
+        elif _rsi_dist <= 40:
+            _pos_factor = 0.15
+        else:
+            _pos_factor = 0.0
+        _balance = self._get_current_balance()
+        _exposure = self._market_exposure(self.current_market)
+        self.trade_logger.log_tick(
+            seconds_remaining=seconds_remaining,
+            indicators=indicators,
+            market_odds=self.last_market_odds,
+            orderbook_metrics=self.last_orderbook_metrics,
+            decision_action=self.last_decision.action,
+            decision_edge=self.last_decision.edge,
+            decision_reason=self.last_decision.reason,
+            signals=self.last_decision.signals,
+            position_factor=_pos_factor,
+            balance=_balance,
+            position_exposure=_exposure,
+            realized_vol_60s=self._vol_context.realized_vol_60s
+            if self._vol_context
+            else None,
+            realized_vol_300s=self._vol_context.realized_vol_300s
+            if self._vol_context
+            else None,
+            vol_regime=self._vol_context.regime.value if self._vol_context else None,
+        )
+
+    def _handle_loop_error(self, exc: Exception, live: Live) -> bool:
+        """Handle an exception in the market loop.
+
+        Returns True if the loop should exit (fatal/threshold reached).
+        """
+        err_msg = str(exc)
+        if err_msg == self._last_error_str:
+            self._consecutive_error_count += 1
+        else:
+            self._consecutive_error_count = 1
+            self._last_error_str = err_msg
+            self._error_backoff = 0.0
+
+        _fatal_hints = (
+            "has no column",
+            "no such table",
+            "no such column",
+            "ImportError",
+            "SyntaxError",
+            "TypeError",
+        )
+        _is_fatal = any(h in err_msg for h in _fatal_hints)
+
+        if _is_fatal and self._consecutive_error_count >= 3:
+            self.console.error(
+                f"Fatal error repeated {self._consecutive_error_count}x, "
+                f"shutting down: {exc}"
+            )
+            self._shutdown_event.set()
+            return True
+
+        if self._consecutive_error_count >= 20:
+            self.console.error(
+                f"Error repeated {self._consecutive_error_count}x, shutting down: {exc}"
+            )
+            self._shutdown_event.set()
+            return True
+
+        if self._consecutive_error_count > 1:
+            self._error_backoff = min(2 ** (self._consecutive_error_count - 1), 30.0)
+            self.console.warning(
+                f"Trading loop error ({self._consecutive_error_count}x, "
+                f"backoff {self._error_backoff:.0f}s): {exc}"
+            )
+            time.sleep(self._error_backoff)
+        else:
+            self.console.warning(f"Trading loop error (will retry): {exc}")
+
+        try:
+            self._update_dashboard(live)
+        except Exception:
+            # Cannot use self.console here — it routes through the dashboard
+            # and would recurse. Use stdlib logging as a fallback.
+            logging.getLogger(__name__).debug(
+                "Dashboard update failed during error recovery",
+                exc_info=True,
+            )
+        return False
 
     # ------------------------------------------------------------------
     # Interactive command callbacks
@@ -700,8 +721,8 @@ class BTC5MinBot(BaseBot):
             try:
                 self.feed.stop()
                 self.feed_started = False
-            except Exception:
-                pass
+            except Exception as feed_exc:
+                self.console.warning(f"Error stopping feed during cleanup: {feed_exc}")
 
         if self.polymarket_feed is not None:
             self.polymarket_feed.stop()
@@ -735,6 +756,10 @@ class BTC5MinBot(BaseBot):
                 try:
                     _tl_bal = self.execution_engine.get_balance().usdc_balance
                 except Exception:
+                    self.console.warning(
+                        "Balance API unavailable during shutdown, "
+                        f"using last known: ${self._last_known_balance:,.2f}"
+                    )
                     _tl_bal = self._last_known_balance
             self.trade_logger.end_session(
                 ending_balance=_tl_bal,
@@ -1137,89 +1162,11 @@ class BTC5MinBot(BaseBot):
                 self.trade_logger.skip_market()
             return
 
-        # P3: Exit-only mode — no new positions when < 90s remaining
-        if seconds_remaining < 90:
+        if seconds_remaining < 90 or decision.action == "HOLD":
             return
 
-        if decision.action == "HOLD":
-            return
-
-        # Minimum order interval: prevent rapid-fire trading.
-        # The event-driven loop can evaluate sub-second, so without this
-        # guard the bot placed 7 orders in 5 seconds.  10s cooldown ensures
-        # the signal is persistent rather than a momentary flicker.
-        now_mono = time.monotonic()
-        if now_mono - self._last_order_time < 10.0:
-            return
-
-        # Cap buys to 3 per direction per market.  This prevents
-        # over-concentration when the signal stays active across many ticks.
         target_dir = "UP" if decision.action == "BUY_UP" else "DOWN"
-        dir_buys = self._market_buy_count.get(target_dir, 0)
-        if dir_buys >= 3:
-            return
-
-        # Post-stop-loss direction ban: never re-enter a direction that
-        # already hit stop-loss in this market.  In testing, the bot
-        # repeatedly bought UP after being stopped out on UP, doubling
-        # down on the same losing thesis.
-        if target_dir in self._stopped_out_directions:
-            return
-
-        # Post-take-profit cooldown: after locking in gains on a
-        # direction, wait before re-entering.  Configurable via
-        # --tp-cooldown (default 0s).  Higher values reduce the
-        # "take profit then get stopped out on re-entry" pattern.
-        tp_cd = self.settings.tp_cooldown_seconds
-        if tp_cd > 0:
-            tp_ts = self._tp_cooldown.get(target_dir, 0.0)
-            if now_mono - tp_ts < tp_cd:
-                return
-
-        # Post-take-profit price gate: only re-enter a direction we
-        # already took profit on if the token price has dropped back
-        # to or below the original entry price.  Without this, the
-        # bot takes profit at e.g. 0.60 then immediately re-buys at
-        # 0.58 — a worse entry that often gets stopped out.
-        if target_dir in self._tp_entry_prices:
-            tp_orig_entry = self._tp_entry_prices[target_dir]
-            cur_token = self.last_market_odds.get(
-                "up_probability" if target_dir == "UP" else "down_probability",
-                0.5,
-            )
-            if cur_token > tp_orig_entry:
-                return  # price hasn't dropped back to our original entry
-
-        # Price stability check: require 3+ *non-fallback* UP prices to
-        # agree on direction.  The WS feed flickers between real prices
-        # and 0.50 fallback ~55% of the time.  Old logic checked the last
-        # 3 raw prices, but with every other tick at 0.50 we never got 3
-        # consecutive real prices — blocking ALL trades.  Now we filter out
-        # fallback values (0.48-0.52) and check the last 3 real prices.
-        real_prices = [p for p in self._recent_up_prices if abs(p - 0.50) > 0.02]
-        if len(real_prices) >= 3:
-            last_3_real = real_prices[-3:]
-            all_above = all(p > 0.52 for p in last_3_real)
-            all_below = all(p < 0.48 for p in last_3_real)
-            if not (all_above or all_below):
-                return  # real prices disagree on direction — wait
-
-        # Block adding to positions already losing > 10%
-        existing_positions = self._positions_for_market(market)
-        for pos in existing_positions:
-            target_dir = "UP" if decision.action == "BUY_UP" else "DOWN"
-            if pos.direction == target_dir and pos.entry_price > 0:
-                cur_price = (
-                    self.last_market_odds.get("up_probability", 0.5)
-                    if pos.direction == "UP"
-                    else self.last_market_odds.get("down_probability", 0.5)
-                )
-                loss_pct = (cur_price - pos.entry_price) / pos.entry_price
-                if loss_pct < -0.10:
-                    return
-
-        # Check min balance floor before placing any trade.
-        if not self._balance_above_floor():
+        if not self._trade_guards_pass(market, decision, target_dir):
             return
 
         market_exposure = self._market_exposure(market)
@@ -1294,6 +1241,65 @@ class BTC5MinBot(BaseBot):
                 self.console.warning(
                     f"Skipping this market after {self.settings.max_order_failures} failed order attempts"
                 )
+
+    def _trade_guards_pass(
+        self,
+        market: MarketInfo,
+        decision: StrategyDecision,
+        target_dir: str,
+    ) -> bool:
+        now_mono = time.monotonic()
+        if now_mono - self._last_order_time < 10.0:
+            return False
+
+        dir_buys = self._market_buy_count.get(target_dir, 0)
+        if dir_buys >= 3:
+            return False
+
+        if target_dir in self._stopped_out_directions:
+            return False
+
+        tp_cd = self.settings.tp_cooldown_seconds
+        if tp_cd > 0:
+            tp_ts = self._tp_cooldown.get(target_dir, 0.0)
+            if now_mono - tp_ts < tp_cd:
+                return False
+
+        if target_dir in self._tp_entry_prices:
+            tp_orig_entry = self._tp_entry_prices[target_dir]
+            cur_token = self.last_market_odds.get(
+                "up_probability" if target_dir == "UP" else "down_probability",
+                0.5,
+            )
+            if cur_token > tp_orig_entry:
+                return False
+
+        # Price stability: require 3+ non-fallback UP prices to agree on
+        # direction.  WS feed flickers between real prices and 0.50 fallback.
+        real_prices = [p for p in self._recent_up_prices if abs(p - 0.50) > 0.02]
+        if len(real_prices) >= 3:
+            last_3_real = real_prices[-3:]
+            all_above = all(p > 0.52 for p in last_3_real)
+            all_below = all(p < 0.48 for p in last_3_real)
+            if not (all_above or all_below):
+                return False
+
+        existing_positions = self._positions_for_market(market)
+        for pos in existing_positions:
+            if pos.direction == target_dir and pos.entry_price > 0:
+                cur_price = (
+                    self.last_market_odds.get("up_probability", 0.5)
+                    if pos.direction == "UP"
+                    else self.last_market_odds.get("down_probability", 0.5)
+                )
+                loss_pct = (cur_price - pos.entry_price) / pos.entry_price
+                if loss_pct < -0.10:
+                    return False
+
+        if not self._balance_above_floor():
+            return False
+
+        return True
 
     def _place_buy_up(self, market: MarketInfo, amount: float) -> None:
         if isinstance(self.execution_engine, PaperTradingEngine):
@@ -1740,131 +1746,192 @@ class BTC5MinBot(BaseBot):
         )
 
         for pos in positions:
-            if pos.direction == "UP":
-                current_price = self.last_market_odds.get("up_probability", 0.5)
-            else:
-                current_price = self.last_market_odds.get("down_probability", 0.5)
-
-            if pos.entry_price <= 0:
-                continue
-            pnl_pct = (current_price - pos.entry_price) / pos.entry_price
-
-            # Must be profitable to trigger any take-profit logic
-            if pnl_pct <= 0:
-                continue
-
-            pos_key = (market.slug, pos.direction)
-            levels_hit = self._tp_levels_hit.get(pos_key, set())
-
-            # ── Safety override 1: price ceiling (always full sell) ──
-            if current_price >= ceiling:
-                reason = (
-                    f"price {current_price:.2f} >= {ceiling:.2f} ceiling "
-                    f"(remaining upside ${1.0 - current_price:.2f}, "
-                    f"downside ${current_price:.2f})"
-                )
-                self._execute_tp_sell(market, pos, current_price, pos.size, reason)
-                # Deactivate trailing if it was running
-                self._tp_trailing_active.pop(pos_key, None)
-                self._tp_trailing_peak.pop(pos_key, None)
-                continue
-
-            # ── Safety override 2: signal reversal (always full sell) ──
-            reversal_threshold = tp1_frac * 0.5
-            signal_opposes = (
-                pos.direction == "UP" and current_action == "BUY_DOWN"
-            ) or (pos.direction == "DOWN" and current_action == "BUY_UP")
-            if pnl_pct >= reversal_threshold and signal_opposes:
-                reason = (
-                    f"signal reversed to {current_action} while "
-                    f"{pnl_pct:.1%} profitable \u2014 locking gains"
-                )
-                self._execute_tp_sell(market, pos, current_price, pos.size, reason)
-                self._tp_trailing_active.pop(pos_key, None)
-                self._tp_trailing_peak.pop(pos_key, None)
-                continue
-
-            # ── Trailing TP check (if active for this position) ──
-            if self._tp_trailing_active.get(pos_key, False):
-                peak = self._tp_trailing_peak.get(pos_key, pnl_pct)
-                peak = max(peak, pnl_pct)
-                self._tp_trailing_peak[pos_key] = peak
-
-                assert trailing_tp is not None  # noqa: S101
-                trailing_drop = peak - pnl_pct
-                trailing_frac = trailing_tp / 100.0
-                if trailing_drop >= trailing_frac:
-                    level_label = "Level 2" if has_level_2 else ""
-                    reason = (
-                        f"{level_label} trailing TP: profit dropped "
-                        f"{pnl_pct:.1%} from peak {peak:.1%} "
-                        f"(pullback {trailing_drop:.1%} >= {trailing_tp:.1f}%)"
-                    ).strip()
-                    self._execute_tp_sell(market, pos, current_price, pos.size, reason)
-                    self._tp_trailing_active.pop(pos_key, None)
-                    self._tp_trailing_peak.pop(pos_key, None)
-                # Still trailing — skip level checks
-                continue
-
-            # ── Level 1 check ──
-            if 1 not in levels_hit and pnl_pct >= tp1_frac:
-                if has_level_2:
-                    # Partial sell at level 1, keep rest for level 2
-                    shares = pos.size * (partial_pct / 100.0)
-                    reason = (
-                        f"Level 1: profit {pnl_pct:.1%} >= "
-                        f"{effective_tp1:.1f}% \u2014 selling {partial_pct:.0f}%"
-                    )
-                    self._execute_tp_sell(market, pos, current_price, shares, reason)
-                    levels_hit.add(1)
-                    self._tp_levels_hit[pos_key] = levels_hit
-                elif trailing_tp is not None:
-                    # Single level with trailing: activate trailing mode
-                    self._tp_trailing_active[pos_key] = True
-                    self._tp_trailing_peak[pos_key] = pnl_pct
-                    self.console.info(
-                        f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
-                        f">= {effective_tp1:.1f}% \u2014 trailing mode activated"
-                    )
-                    levels_hit.add(1)
-                    self._tp_levels_hit[pos_key] = levels_hit
-                else:
-                    # Single level, no trailing: sell 100%
-                    reason = f"profit {pnl_pct:.1%} >= {effective_tp1:.1f}% threshold"
-                    self._execute_tp_sell(market, pos, current_price, pos.size, reason)
-                    levels_hit.add(1)
-                    self._tp_levels_hit[pos_key] = levels_hit
-                continue
-
-            # ── Level 2 check (only if level 1 was hit) ──
-            if (
-                has_level_2
-                and 1 in levels_hit
-                and 2 not in levels_hit
-                and tp2_frac is not None
-                and pnl_pct >= tp2_frac
-            ):
-                if trailing_tp is not None:
-                    # Level 2 with trailing: activate trailing mode
-                    self._tp_trailing_active[pos_key] = True
-                    self._tp_trailing_peak[pos_key] = pnl_pct
-                    self.console.info(
-                        f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
-                        f">= {effective_tp2:.1f}% (L2) \u2014 trailing mode activated"
-                    )
-                    levels_hit.add(2)
-                    self._tp_levels_hit[pos_key] = levels_hit
-                else:
-                    # Level 2, no trailing: sell remaining 100%
-                    reason = (
-                        f"Level 2: profit {pnl_pct:.1%} >= "
-                        f"{effective_tp2:.1f}% threshold"
-                    )
-                    self._execute_tp_sell(market, pos, current_price, pos.size, reason)
-                    levels_hit.add(2)
-                    self._tp_levels_hit[pos_key] = levels_hit
+            self._evaluate_tp_for_position(
+                market,
+                pos,
+                current_action,
+                ceiling,
+                trailing_tp,
+                tp1_frac,
+                tp2_frac,
+                effective_tp1,
+                effective_tp2,
+                has_level_2,
+                partial_pct,
+            )
 
         self._update_dashboard(live)
+
+    def _evaluate_tp_for_position(
+        self,
+        market: MarketInfo,
+        pos: "Position",
+        current_action: str,
+        ceiling: float,
+        trailing_tp: float | None,
+        tp1_frac: float,
+        tp2_frac: float | None,
+        effective_tp1: float,
+        effective_tp2: float | None,
+        has_level_2: bool,
+        partial_pct: float,
+    ) -> None:
+        if pos.direction == "UP":
+            current_price = self.last_market_odds.get("up_probability", 0.5)
+        else:
+            current_price = self.last_market_odds.get("down_probability", 0.5)
+
+        if pos.entry_price <= 0:
+            return
+        pnl_pct = (current_price - pos.entry_price) / pos.entry_price
+
+        if pnl_pct <= 0:
+            return
+
+        pos_key = (market.slug, pos.direction)
+        levels_hit = self._tp_levels_hit.get(pos_key, set())
+
+        if current_price >= ceiling:
+            reason = (
+                f"price {current_price:.2f} >= {ceiling:.2f} ceiling "
+                f"(remaining upside ${1.0 - current_price:.2f}, "
+                f"downside ${current_price:.2f})"
+            )
+            self._execute_tp_sell(market, pos, current_price, pos.size, reason)
+            self._tp_trailing_active.pop(pos_key, None)
+            self._tp_trailing_peak.pop(pos_key, None)
+            return
+
+        reversal_threshold = tp1_frac * 0.5
+        signal_opposes = (pos.direction == "UP" and current_action == "BUY_DOWN") or (
+            pos.direction == "DOWN" and current_action == "BUY_UP"
+        )
+        if pnl_pct >= reversal_threshold and signal_opposes:
+            reason = (
+                f"signal reversed to {current_action} while "
+                f"{pnl_pct:.1%} profitable \u2014 locking gains"
+            )
+            self._execute_tp_sell(market, pos, current_price, pos.size, reason)
+            self._tp_trailing_active.pop(pos_key, None)
+            self._tp_trailing_peak.pop(pos_key, None)
+            return
+
+        if self._tp_trailing_active.get(pos_key, False):
+            self._check_trailing_tp_pullback(
+                market,
+                pos,
+                pos_key,
+                pnl_pct,
+                current_price,
+                trailing_tp,
+                has_level_2,
+            )
+            return
+
+        self._check_tp_levels(
+            market,
+            pos,
+            pos_key,
+            levels_hit,
+            pnl_pct,
+            current_price,
+            tp1_frac,
+            tp2_frac,
+            effective_tp1,
+            effective_tp2,
+            has_level_2,
+            partial_pct,
+            trailing_tp,
+        )
+
+    def _check_trailing_tp_pullback(
+        self,
+        market: MarketInfo,
+        pos: "Position",
+        pos_key: tuple[str, str],
+        pnl_pct: float,
+        current_price: float,
+        trailing_tp: float | None,
+        has_level_2: bool,
+    ) -> None:
+        peak = self._tp_trailing_peak.get(pos_key, pnl_pct)
+        peak = max(peak, pnl_pct)
+        self._tp_trailing_peak[pos_key] = peak
+
+        if trailing_tp is None:
+            raise RuntimeError("trailing_tp is None while trailing TP is active")
+        trailing_drop = peak - pnl_pct
+        trailing_frac = trailing_tp / 100.0
+        if trailing_drop >= trailing_frac:
+            level_label = "Level 2" if has_level_2 else ""
+            reason = (
+                f"{level_label} trailing TP: profit dropped "
+                f"{pnl_pct:.1%} from peak {peak:.1%} "
+                f"(pullback {trailing_drop:.1%} >= {trailing_tp:.1f}%)"
+            ).strip()
+            self._execute_tp_sell(market, pos, current_price, pos.size, reason)
+            self._tp_trailing_active.pop(pos_key, None)
+            self._tp_trailing_peak.pop(pos_key, None)
+
+    def _check_tp_levels(
+        self,
+        market: MarketInfo,
+        pos: "Position",
+        pos_key: tuple[str, str],
+        levels_hit: set[int],
+        pnl_pct: float,
+        current_price: float,
+        tp1_frac: float,
+        tp2_frac: float | None,
+        effective_tp1: float,
+        effective_tp2: float | None,
+        has_level_2: bool,
+        partial_pct: float,
+        trailing_tp: float | None,
+    ) -> None:
+        if 1 not in levels_hit and pnl_pct >= tp1_frac:
+            if has_level_2:
+                shares = pos.size * (partial_pct / 100.0)
+                reason = (
+                    f"Level 1: profit {pnl_pct:.1%} >= "
+                    f"{effective_tp1:.1f}% \u2014 selling {partial_pct:.0f}%"
+                )
+                self._execute_tp_sell(market, pos, current_price, shares, reason)
+            elif trailing_tp is not None:
+                self._tp_trailing_active[pos_key] = True
+                self._tp_trailing_peak[pos_key] = pnl_pct
+                self.console.info(
+                    f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
+                    f">= {effective_tp1:.1f}% \u2014 trailing mode activated"
+                )
+            else:
+                reason = f"profit {pnl_pct:.1%} >= {effective_tp1:.1f}% threshold"
+                self._execute_tp_sell(market, pos, current_price, pos.size, reason)
+            levels_hit.add(1)
+            self._tp_levels_hit[pos_key] = levels_hit
+            return
+
+        if (
+            has_level_2
+            and 1 in levels_hit
+            and 2 not in levels_hit
+            and tp2_frac is not None
+            and pnl_pct >= tp2_frac
+        ):
+            if trailing_tp is not None:
+                self._tp_trailing_active[pos_key] = True
+                self._tp_trailing_peak[pos_key] = pnl_pct
+                self.console.info(
+                    f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
+                    f">= {effective_tp2:.1f}% (L2) \u2014 trailing mode activated"
+                )
+            else:
+                reason = (
+                    f"Level 2: profit {pnl_pct:.1%} >= {effective_tp2:.1f}% threshold"
+                )
+                self._execute_tp_sell(market, pos, current_price, pos.size, reason)
+            levels_hit.add(2)
+            self._tp_levels_hit[pos_key] = levels_hit
 
     def _execute_tp_sell(
         self,
@@ -2405,223 +2472,30 @@ class BTC5MinBot(BaseBot):
             self.current_market.start_time if self.current_market is not None else None
         )
 
-        latest_candle = self.feed.get_latest() if self.feed is not None else None
-        history = self.feed.get_history(6) if self.feed is not None else []
-
-        # Real-time BTC price: prefer Polymarket RTDS (matches their
-        # resolution source), fall back to BinanceFeed live candle.
-        btc_price = 0.0
-        if self.crypto_feed is not None and self.crypto_feed.has_data:
-            btc_price = self.crypto_feed.get_current_price()
-        if btc_price == 0.0 and self.feed is not None:
-            btc_price = self.feed.get_current_price()
-        if btc_price == 0.0 and latest_candle is not None:
-            btc_price = latest_candle.close
-
-        # Price change: prefer RTDS rolling window, else candle history.
-        if self.crypto_feed is not None and self.crypto_feed.has_data:
-            price_change_5min = self.crypto_feed.get_price_change_pct(300.0)
-        elif len(history) >= 2 and history[0].close > 0:
-            price_change_5min = (
-                (history[-1].close - history[0].close) / history[0].close
-            ) * 100
-        else:
-            price_change_5min = 0.0
-
-        # UP/DOWN prices for display.  The REST-derived last_market_odds
-        # (set by _extract_market_odds each tick) is the source of truth.
-        # The WS feed object is passed to DynamicStatusLine for real-time
-        # 4fps reads, with these values as the fallback.
+        btc_price, price_change_5min = self._get_btc_price_data()
         up_price = self.last_market_odds.get("up_probability", 0.0)
         down_price = self.last_market_odds.get("down_probability", 0.0)
 
-        positions = []
-        if self.current_market is not None:
-            positions = self._positions_for_market(self.current_market)
+        (
+            positions,
+            closed_positions,
+            trades,
+            all_trades,
+            total_pnl,
+            win_rate,
+            balance,
+        ) = self._get_trading_state()
 
-        closed_positions: list["Position"] = []
-        if isinstance(self.execution_engine, PaperTradingEngine):
-            closed_positions = self.execution_engine.get_closed_positions()
-            if self.current_market is not None:
-                closed_positions = [
-                    p
-                    for p in closed_positions
-                    if p.market_slug == self.current_market.slug
-                ]
-
-        all_trades: list[Trade] = []
-        total_pnl = 0.0
-        win_rate = 0.0
-        if isinstance(self.execution_engine, PaperTradingEngine):
-            all_trades = self.execution_engine.get_trade_history()
-            total_pnl = self.execution_engine.get_total_pnl()
-            win_rate = self.execution_engine.get_win_rate()
-        elif isinstance(self.execution_engine, OrderManager):
-            all_trades = self.execution_engine.get_trade_history()
-            # Calculate PnL and win rate from recorded live trades.
-            sell_trades = [t for t in all_trades if t.side == "SELL"]
-            if sell_trades:
-                total_pnl = sum((t.price * t.size) - t.total_cost for t in sell_trades)
-                wins = sum(1 for t in sell_trades if (t.price * t.size) > t.total_cost)
-                win_rate = wins / len(sell_trades)
-
-        # Filter trades to the current market for the dashboard display.
-        # PnL and win_rate above remain cumulative (session-wide) by design.
-        if self.current_market is not None:
-            market_ids = {self.current_market.slug, self.current_market.question}
-            trades = [t for t in all_trades if t.market_slug in market_ids]
-        else:
-            trades = all_trades
-        # Use cached balance helper for live mode (handles API failures gracefully).
-        if isinstance(self.execution_engine, PaperTradingEngine):
-            balance = self.execution_engine.get_balance().usdc_balance
-        elif isinstance(self.execution_engine, OrderManager):
-            balance = self._get_current_balance()
-        else:
-            balance = 0.0
-
-        signals = []
-        if self.last_decision is not None:
-            signals = [
-                {
-                    "name": signal.name,
-                    "value": signal.value,
-                    "confidence": signal.confidence,
-                }
-                for signal in self.last_decision.signals
+        signals = (
+            [
+                {"name": s.name, "value": s.value, "confidence": s.confidence}
+                for s in self.last_decision.signals
             ]
-
-        # Build structured analysis entries for the dashboard panel.
-        # Each entry is (label, value, style) or None for a section break.
-        analysis_entries: list[tuple[str, str, str] | None] = []
-
-        # ── Strategy section ──
-        if (
-            self.indicator_engine is not None
-            and self.indicator_engine.last_momentum_note
-        ):
-            analysis_entries.append(
-                ("Momentum", self.indicator_engine.last_momentum_note, "cyan")
-            )
-        if self.last_decision is not None:
-            action = self.last_decision.action
-            a_style = (
-                "bold green"
-                if "UP" in action
-                else "bold red"
-                if "DOWN" in action
-                else "yellow"
-            )
-            analysis_entries.append(("Action", action, a_style))
-            analysis_entries.append(("Edge", f"{self.last_decision.edge:.4f}", "cyan"))
-            score = sum(s.value for s in self.last_decision.signals)
-            s_style = "green" if score > 0.1 else "red" if score < -0.1 else "yellow"
-            analysis_entries.append(("Score", f"{score:+.2f}", s_style))
-            analysis_entries.append(("Reason", self.last_decision.reason, "dim"))
-
-        # ── Risk management section ──
-        tsl = self.settings.trailing_stop_loss_pct
-        tsw = self.settings.trailing_stop_win_pct
-        has_risk_entries = (
-            (tsl is not None or tsw is not None)
-            or self.settings.hard_loss_limit_pct is not None
-            or self.settings.hard_loss_limit_usd is not None
-            or self.settings.risk_pct is not None
-            or self.settings.min_balance is not None
-            or self.settings.min_balance_pct is not None
+            if self.last_decision is not None
+            else []
         )
-        if has_risk_entries and analysis_entries:
-            analysis_entries.append(None)  # section break
 
-        if tsl is not None or tsw is not None:
-            if self.trailing_stop_triggered:
-                analysis_entries.append(
-                    (
-                        "STOP FIRED",
-                        self.trailing_stop_triggered,
-                        "bold red",
-                    )
-                )
-            elif self.peak_position_value > 0:
-                parts = [f"Peak ${self.peak_position_value:.2f}"]
-                if self.peak_position_profit > 0:
-                    parts.append(f"Profit ${self.peak_position_profit:.2f}")
-                if tsl is not None:
-                    parts.append(f"SL {tsl:.1f}%")
-                if tsw is not None:
-                    parts.append(f"SW {tsw:.1f}%")
-                analysis_entries.append(
-                    ("Trailing", "  \u2502  ".join(parts), "magenta")
-                )
-            else:
-                stops = []
-                if tsl is not None:
-                    stops.append(f"loss {tsl:.1f}%")
-                if tsw is not None:
-                    stops.append(f"win {tsw:.1f}%")
-                analysis_entries.append(
-                    ("Trailing", f"{', '.join(stops)} (waiting)", "dim")
-                )
-
-        hl_pct = self.settings.hard_loss_limit_pct
-        hl_usd = self.settings.hard_loss_limit_usd
-        if hl_pct is not None or hl_usd is not None:
-            if self._hard_loss_triggered:
-                analysis_entries.append(
-                    ("HARD LOSS", self._hard_loss_triggered, "bold red")
-                )
-            else:
-                parts_hl: list[str] = []
-                if hl_pct is not None:
-                    threshold_usd = self._starting_balance * hl_pct / 100.0
-                    parts_hl.append(f"{hl_pct:.1f}% (${threshold_usd:.2f})")
-                if hl_usd is not None:
-                    parts_hl.append(f"${hl_usd:.2f}")
-                total_pnl_now = 0.0
-                if isinstance(self.execution_engine, PaperTradingEngine):
-                    total_pnl_now = self.execution_engine.get_total_pnl()
-                val = f"{' / '.join(parts_hl)}  \u2502  PnL ${total_pnl_now:+.2f}"
-                analysis_entries.append(("Hard Loss", val, "red"))
-
-        if self.settings.risk_pct is not None:
-            cur_bal = self._get_current_balance()
-            risk_amt = cur_bal * self.settings.risk_pct / 100.0 if cur_bal > 0 else 0.0
-            analysis_entries.append(
-                (
-                    "Risk Rule",
-                    f"{self.settings.risk_pct:.1f}% \u2192 ${risk_amt:,.2f}/trade",
-                    "yellow",
-                )
-            )
-
-        if (
-            self.settings.min_balance is not None
-            or self.settings.min_balance_pct is not None
-        ):
-            cur_bal = self._get_current_balance()
-            eff_floor = self._get_effective_min_balance()
-            floor_val = eff_floor if eff_floor is not None else 0.0
-            headroom = cur_bal - floor_val
-            parts_mb: list[str] = []
-            if self.settings.min_balance is not None:
-                parts_mb.append(f"${self.settings.min_balance:,.2f}")
-            if self.settings.min_balance_pct is not None:
-                pct_floor = (
-                    self._peak_balance * self.settings.min_balance_pct / 100.0
-                    if self._peak_balance > 0
-                    else 0.0
-                )
-                parts_mb.append(
-                    f"{self.settings.min_balance_pct:.0f}%=${format_usd(pct_floor)}"
-                )
-            h_style = "green" if headroom > 50 else "yellow" if headroom > 10 else "red"
-            analysis_entries.append(
-                (
-                    "Min Bal",
-                    f"{' / '.join(parts_mb)}  \u2502  Room ${headroom:,.2f}",
-                    h_style,
-                )
-            )
+        analysis_entries = self._build_analysis_entries()
 
         return {
             "vol_regime": self._vol_context.regime.value
@@ -2684,6 +2558,215 @@ class BTC5MinBot(BaseBot):
             },
             "command_input": self.command_input,
         }
+
+    def _get_btc_price_data(self) -> tuple[float, float]:
+        latest_candle = self.feed.get_latest() if self.feed is not None else None
+        history = self.feed.get_history(6) if self.feed is not None else []
+
+        # Prefer Polymarket RTDS (matches their resolution source),
+        # fall back to BinanceFeed live candle.
+        btc_price = 0.0
+        if self.crypto_feed is not None and self.crypto_feed.has_data:
+            btc_price = self.crypto_feed.get_current_price()
+        if btc_price == 0.0 and self.feed is not None:
+            btc_price = self.feed.get_current_price()
+        if btc_price == 0.0 and latest_candle is not None:
+            btc_price = latest_candle.close
+
+        if self.crypto_feed is not None and self.crypto_feed.has_data:
+            price_change_5min = self.crypto_feed.get_price_change_pct(300.0)
+        elif len(history) >= 2 and history[0].close > 0:
+            price_change_5min = (
+                (history[-1].close - history[0].close) / history[0].close
+            ) * 100
+        else:
+            price_change_5min = 0.0
+
+        return btc_price, price_change_5min
+
+    def _get_trading_state(
+        self,
+    ) -> tuple[
+        list["Position"],
+        list["Position"],
+        list[Trade],
+        list[Trade],
+        float,
+        float,
+        float,
+    ]:
+        positions: list["Position"] = []
+        if self.current_market is not None:
+            positions = self._positions_for_market(self.current_market)
+
+        closed_positions: list["Position"] = []
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            closed_positions = self.execution_engine.get_closed_positions()
+            if self.current_market is not None:
+                closed_positions = [
+                    p
+                    for p in closed_positions
+                    if p.market_slug == self.current_market.slug
+                ]
+
+        all_trades: list[Trade] = []
+        total_pnl = 0.0
+        win_rate = 0.0
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            all_trades = self.execution_engine.get_trade_history()
+            total_pnl = self.execution_engine.get_total_pnl()
+            win_rate = self.execution_engine.get_win_rate()
+        elif isinstance(self.execution_engine, OrderManager):
+            all_trades = self.execution_engine.get_trade_history()
+            sell_trades = [t for t in all_trades if t.side == "SELL"]
+            if sell_trades:
+                total_pnl = sum((t.price * t.size) - t.total_cost for t in sell_trades)
+                wins = sum(1 for t in sell_trades if (t.price * t.size) > t.total_cost)
+                win_rate = wins / len(sell_trades)
+
+        if self.current_market is not None:
+            market_ids = {self.current_market.slug, self.current_market.question}
+            trades = [t for t in all_trades if t.market_slug in market_ids]
+        else:
+            trades = all_trades
+
+        if isinstance(self.execution_engine, PaperTradingEngine):
+            balance = self.execution_engine.get_balance().usdc_balance
+        elif isinstance(self.execution_engine, OrderManager):
+            balance = self._get_current_balance()
+        else:
+            balance = 0.0
+
+        return (
+            positions,
+            closed_positions,
+            trades,
+            all_trades,
+            total_pnl,
+            win_rate,
+            balance,
+        )
+
+    def _build_analysis_entries(self) -> list[tuple[str, str, str] | None]:
+        entries: list[tuple[str, str, str] | None] = []
+
+        if (
+            self.indicator_engine is not None
+            and self.indicator_engine.last_momentum_note
+        ):
+            entries.append(
+                ("Momentum", self.indicator_engine.last_momentum_note, "cyan")
+            )
+        if self.last_decision is not None:
+            action = self.last_decision.action
+            a_style = (
+                "bold green"
+                if "UP" in action
+                else "bold red"
+                if "DOWN" in action
+                else "yellow"
+            )
+            entries.append(("Action", action, a_style))
+            entries.append(("Edge", f"{self.last_decision.edge:.4f}", "cyan"))
+            score = sum(s.value for s in self.last_decision.signals)
+            s_style = "green" if score > 0.1 else "red" if score < -0.1 else "yellow"
+            entries.append(("Score", f"{score:+.2f}", s_style))
+            entries.append(("Reason", self.last_decision.reason, "dim"))
+
+        self._append_risk_entries(entries)
+        return entries
+
+    def _append_risk_entries(self, entries: list[tuple[str, str, str] | None]) -> None:
+        tsl = self.settings.trailing_stop_loss_pct
+        tsw = self.settings.trailing_stop_win_pct
+        has_risk_entries = (
+            (tsl is not None or tsw is not None)
+            or self.settings.hard_loss_limit_pct is not None
+            or self.settings.hard_loss_limit_usd is not None
+            or self.settings.risk_pct is not None
+            or self.settings.min_balance is not None
+            or self.settings.min_balance_pct is not None
+        )
+        if has_risk_entries and entries:
+            entries.append(None)
+
+        if tsl is not None or tsw is not None:
+            if self.trailing_stop_triggered:
+                entries.append(("STOP FIRED", self.trailing_stop_triggered, "bold red"))
+            elif self.peak_position_value > 0:
+                parts = [f"Peak ${self.peak_position_value:.2f}"]
+                if self.peak_position_profit > 0:
+                    parts.append(f"Profit ${self.peak_position_profit:.2f}")
+                if tsl is not None:
+                    parts.append(f"SL {tsl:.1f}%")
+                if tsw is not None:
+                    parts.append(f"SW {tsw:.1f}%")
+                entries.append(("Trailing", "  \u2502  ".join(parts), "magenta"))
+            else:
+                stops = []
+                if tsl is not None:
+                    stops.append(f"loss {tsl:.1f}%")
+                if tsw is not None:
+                    stops.append(f"win {tsw:.1f}%")
+                entries.append(("Trailing", f"{', '.join(stops)} (waiting)", "dim"))
+
+        hl_pct = self.settings.hard_loss_limit_pct
+        hl_usd = self.settings.hard_loss_limit_usd
+        if hl_pct is not None or hl_usd is not None:
+            if self._hard_loss_triggered:
+                entries.append(("HARD LOSS", self._hard_loss_triggered, "bold red"))
+            else:
+                parts_hl: list[str] = []
+                if hl_pct is not None:
+                    threshold_usd = self._starting_balance * hl_pct / 100.0
+                    parts_hl.append(f"{hl_pct:.1f}% (${threshold_usd:.2f})")
+                if hl_usd is not None:
+                    parts_hl.append(f"${hl_usd:.2f}")
+                total_pnl_now = 0.0
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    total_pnl_now = self.execution_engine.get_total_pnl()
+                val = f"{' / '.join(parts_hl)}  \u2502  PnL ${total_pnl_now:+.2f}"
+                entries.append(("Hard Loss", val, "red"))
+
+        if self.settings.risk_pct is not None:
+            cur_bal = self._get_current_balance()
+            risk_amt = cur_bal * self.settings.risk_pct / 100.0 if cur_bal > 0 else 0.0
+            entries.append(
+                (
+                    "Risk Rule",
+                    f"{self.settings.risk_pct:.1f}% \u2192 ${risk_amt:,.2f}/trade",
+                    "yellow",
+                )
+            )
+
+        if (
+            self.settings.min_balance is not None
+            or self.settings.min_balance_pct is not None
+        ):
+            cur_bal = self._get_current_balance()
+            eff_floor = self._get_effective_min_balance()
+            floor_val = eff_floor if eff_floor is not None else 0.0
+            headroom = cur_bal - floor_val
+            parts_mb: list[str] = []
+            if self.settings.min_balance is not None:
+                parts_mb.append(f"${self.settings.min_balance:,.2f}")
+            if self.settings.min_balance_pct is not None:
+                pct_floor = (
+                    self._peak_balance * self.settings.min_balance_pct / 100.0
+                    if self._peak_balance > 0
+                    else 0.0
+                )
+                parts_mb.append(
+                    f"{self.settings.min_balance_pct:.0f}%=${format_usd(pct_floor)}"
+                )
+            h_style = "green" if headroom > 50 else "yellow" if headroom > 10 else "red"
+            entries.append(
+                (
+                    "Min Bal",
+                    f"{' / '.join(parts_mb)}  \u2502  Room ${headroom:,.2f}",
+                    h_style,
+                )
+            )
 
     def _update_dashboard(self, live: Live) -> None:
         if self.dashboard is None:

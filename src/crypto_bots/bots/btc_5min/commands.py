@@ -8,6 +8,7 @@ commands (on Enter) are queued for the bot loop to poll each tick.
 
 from __future__ import annotations
 
+import logging
 import select
 import sys
 import threading
@@ -68,7 +69,10 @@ class CommandInput:
                     sys.stdin.fileno(), termios.TCSADRAIN, self._old_settings
                 )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug(
+                    "Failed to restore terminal settings during cleanup",
+                    exc_info=True,
+                )
             self._old_settings = None
 
     # -- public API ----------------------------------------------------------
