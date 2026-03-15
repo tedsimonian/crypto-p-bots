@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import random
 import time
@@ -533,7 +534,9 @@ class PaperTradingEngine:
                 error_message=error_message,
             )
         except Exception:
-            pass
+            logging.getLogger(__name__).debug(
+                "Trade logger failed for execution event", exc_info=True
+            )
 
     def update_position_prices(
         self, market_slug: str, up_price: float, dn_price: float

@@ -519,75 +519,18 @@ class OrderManager:
             except PolyApiException as exc:
                 latency_ms = int((time.monotonic() - start_time) * 1000)
                 last_exc = exc
-                status_code = getattr(exc, "status_code", None)
-                error_msg_str = str(getattr(exc, "error_msg", "")) or str(exc)
-
-                if status_code is None:
-                    self._log_execution(
-                        decision_price=decision_price,
-                        fill_price=0.0,
-                        latency_ms=latency_ms,
-                        status="TIMEOUT",
-                        attempt_number=attempt,
-                        error_message=error_msg_str,
-                    )
-                    size_est = (
-                        rounded_amount / rounded_price
-                        if side == BUY
-                        else rounded_amount
-                    )
-                    duplicate = self._find_matching_open_order(
-                        token_id, side, size_est, rounded_price
-                    )
-                    if duplicate is not None:
-                        return self._to_order_response(
-                            duplicate,
-                            fallback_status="PENDING",
-                            fallback_error="The exchange accepted your order before the timeout.",
-                        )
-
-                elif status_code in _NON_RETRYABLE_STATUS_CODES:
-                    self._log_execution(
-                        decision_price=decision_price,
-                        fill_price=0.0,
-                        latency_ms=latency_ms,
-                        status="REJECTED",
-                        attempt_number=attempt,
-                        error_message=error_msg_str,
-                    )
-                    raise self._translate_api_error(exc, "place your order") from exc
-
-                elif self._is_non_retryable_error_msg(error_msg_str):
-                    self._log_execution(
-                        decision_price=decision_price,
-                        fill_price=0.0,
-                        latency_ms=latency_ms,
-                        status="REJECTED",
-                        attempt_number=attempt,
-                        error_message=error_msg_str,
-                    )
-                    raise self._translate_api_error(exc, "place your order") from exc
-
-                else:
-                    self._log_execution(
-                        decision_price=decision_price,
-                        fill_price=0.0,
-                        latency_ms=latency_ms,
-                        status=f"RETRY_{status_code or 'UNKNOWN'}",
-                        attempt_number=attempt,
-                        error_message=error_msg_str,
-                    )
-
-                if attempt < _MAX_RETRY_ATTEMPTS:
-                    delay = _backoff_with_jitter(attempt)
-                    logger.warning(
-                        "Order attempt %d/%d failed (status=%s), retrying in %.1fs",
-                        attempt,
-                        _MAX_RETRY_ATTEMPTS,
-                        status_code,
-                        delay,
-                    )
-                    time.sleep(delay)
+                result = self._handle_order_api_error(
+                    exc,
+                    token_id,
+                    side,
+                    rounded_amount,
+                    rounded_price,
+                    decision_price,
+                    latency_ms,
+                    attempt,
+                )
+                if result is not None:
+                    return result
 
         self._log_execution(
             decision_price=decision_price,
@@ -602,6 +545,74 @@ class OrderManager:
                 last_exc, "place your order after multiple retries"
             ) from last_exc
         raise TradingError(f"Order failed after {_MAX_RETRY_ATTEMPTS} attempts")
+
+    def _handle_order_api_error(
+        self,
+        exc: Exception,
+        token_id: str,
+        side: str,
+        rounded_amount: float,
+        rounded_price: float,
+        decision_price: float | None,
+        latency_ms: int,
+        attempt: int,
+    ) -> OrderResponse | None:
+        status_code = getattr(exc, "status_code", None)
+        error_msg_str = str(getattr(exc, "error_msg", "")) or str(exc)
+
+        if status_code is None:
+            self._log_execution(
+                decision_price=decision_price,
+                fill_price=0.0,
+                latency_ms=latency_ms,
+                status="TIMEOUT",
+                attempt_number=attempt,
+                error_message=error_msg_str,
+            )
+            size_est = rounded_amount / rounded_price if side == BUY else rounded_amount
+            duplicate = self._find_matching_open_order(
+                token_id, side, size_est, rounded_price
+            )
+            if duplicate is not None:
+                return self._to_order_response(
+                    duplicate,
+                    fallback_status="PENDING",
+                    fallback_error="The exchange accepted your order before the timeout.",
+                )
+        elif (
+            status_code in _NON_RETRYABLE_STATUS_CODES
+            or self._is_non_retryable_error_msg(error_msg_str)
+        ):
+            self._log_execution(
+                decision_price=decision_price,
+                fill_price=0.0,
+                latency_ms=latency_ms,
+                status="REJECTED",
+                attempt_number=attempt,
+                error_message=error_msg_str,
+            )
+            raise self._translate_api_error(exc, "place your order") from exc
+        else:
+            self._log_execution(
+                decision_price=decision_price,
+                fill_price=0.0,
+                latency_ms=latency_ms,
+                status=f"RETRY_{status_code or 'UNKNOWN'}",
+                attempt_number=attempt,
+                error_message=error_msg_str,
+            )
+
+        if attempt < _MAX_RETRY_ATTEMPTS:
+            delay = _backoff_with_jitter(attempt)
+            logger.warning(
+                "Order attempt %d/%d failed (status=%s), retrying in %.1fs",
+                attempt,
+                _MAX_RETRY_ATTEMPTS,
+                status_code,
+                delay,
+            )
+            time.sleep(delay)
+        return None
 
     @staticmethod
     def _is_non_retryable_error_msg(msg: str) -> bool:
@@ -632,7 +643,7 @@ class OrderManager:
                 error_message=error_message,
             )
         except Exception:
-            pass  # Fire-and-forget: never block order execution
+            logger.debug("Trade logger failed for execution event", exc_info=True)
 
     def _find_matching_open_order(
         self,
@@ -753,7 +764,7 @@ class HeartbeatManager:
                         or self.heartbeat_id
                     )
             except PolyApiException:
-                pass
+                logger.debug("Heartbeat request failed", exc_info=True)
 
             if self._stop_event.wait(self.interval):
                 break

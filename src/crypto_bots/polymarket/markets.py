@@ -134,7 +134,9 @@ class MarketDiscovery:
                 self._console.success(f"Found market: {_format_market_label(market)}")
                 return market
 
-            logger.debug("No BTC 5-min market found, retrying in %.0fs", self._poll_interval)
+            logger.debug(
+                "No BTC 5-min market found, retrying in %.0fs", self._poll_interval
+            )
             time.sleep(self._poll_interval)
 
         return None
@@ -153,7 +155,9 @@ class MarketDiscovery:
             resp = requests.get(url, params=params, timeout=10)
             resp.raise_for_status()
         except requests.ConnectionError:
-            self._console.error("Cannot reach the Polymarket API — check your internet connection")
+            self._console.error(
+                "Cannot reach the Polymarket API — check your internet connection"
+            )
             return None
         except requests.Timeout:
             self._console.error("Polymarket API took too long to respond")
@@ -247,7 +251,7 @@ def _parse_clob_token_ids(raw_value: "str | list[Any]") -> list[str]:
         if isinstance(parsed, list):
             return [str(t) for t in parsed]
     except (json.JSONDecodeError, TypeError):
-        pass
+        logger.debug("Failed to parse clobTokenIds: %r", raw_value)
     return []
 
 
