@@ -346,7 +346,7 @@ class BotDashboard:
 
         status_h = 8
         data_h = 14
-        bottom_h = 28
+        bottom_h = 20
         command_h = 1
         fixed = status_h + data_h + bottom_h + command_h  # 51
 
@@ -441,6 +441,7 @@ class BotDashboard:
             show_header=True, header_style="bold cyan", expand=True, padding=(0, 1)
         )
         tbl.add_column("Time", style="cyan", width=8)
+        tbl.add_column("Type", width=4)
         tbl.add_column("Dir", width=4)
         tbl.add_column("Pos", style="dim", width=3)
         tbl.add_column("Shares", justify="right")
@@ -448,7 +449,9 @@ class BotDashboard:
         tbl.add_column("Value", justify="right")
 
         if not trades:
-            tbl.add_row("\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014")
+            tbl.add_row(
+                "\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014", "\u2014"
+            )
         else:
             for trade in reversed(trades[-5:]):
                 ts = (
@@ -458,10 +461,19 @@ class BotDashboard:
                 )
                 d = getattr(trade, "direction", "\u2014")
                 dc = "green" if d == "UP" else "red" if d == "DOWN" else "white"
+                side = getattr(trade, "side", "\u2014")
+                side_style = (
+                    "bold green"
+                    if side == "BUY"
+                    else "bold red"
+                    if side == "SELL"
+                    else "white"
+                )
                 total_value = getattr(trade, "total_cost", trade.size * trade.price)
                 pos_ref = str(dir_to_pos.get(d, "\u2014"))
                 tbl.add_row(
                     ts,
+                    Text(side, style=side_style),
                     Text(d, style=f"bold {dc}"),
                     pos_ref,
                     f"{trade.size:.1f}",
