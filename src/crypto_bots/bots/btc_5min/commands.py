@@ -132,25 +132,18 @@ _SETTABLE_FLAGS: dict[str, tuple[str, type, str]] = {
     "max-position": ("max_position_per_market", float, "Max position"),
     "max-pos": ("max_position_per_market", float, "Max position"),
     "min-balance": ("min_balance_pct", float, "Min balance %"),
-    "take-profit": ("take_profit_pct", float, "Take profit %"),
-    "tp": ("take_profit_pct", float, "Take profit %"),
     "trailing-tp": ("trailing_take_profit_pct", float, "Trailing TP %"),
-    "stop-loss": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
-    "sl": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
     "trailing-sl": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
-    "edge": ("min_edge", float, "Min edge"),
-    "min-edge": ("min_edge", float, "Min edge"),
-    "poll": ("poll_interval", float, "Poll interval"),
+    "sl": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
+    "take-profit": ("take_profit", bool, "Take profit"),
+    "tp": ("take_profit", bool, "Take profit"),
+    "stop-loss": ("stop_loss", bool, "Stop loss"),
 }
 
-# Settings attributes that accept None (Optional fields).
-# Non-nullable settings like poll_interval, trade_amount, max_order_failures
-# must NOT be set to None — doing so would crash the bot loop.
 _NULLABLE_ATTRS: set[str] = {
     "risk_pct",
     "trailing_stop_loss_pct",
     "min_balance_pct",
-    "take_profit_pct",
     "trailing_take_profit_pct",
 }
 
@@ -323,17 +316,14 @@ class CommandExecutor:
             f"Min balance: {s.min_balance_pct}% of peak"
             if s.min_balance_pct
             else "Min balance: OFF",
-            f"Take profit: {s.take_profit_pct}%"
-            if s.take_profit_pct
-            else "Take profit: OFF",
+            f"Take profit: {'ON' if s.take_profit else 'OFF'}",
             f"Trailing TP: {s.trailing_take_profit_pct}%"
             if s.trailing_take_profit_pct
             else "Trailing TP: OFF",
-            f"Stop loss: {s.trailing_stop_loss_pct}% trailing"
+            f"Stop loss: {'ON' if s.stop_loss else 'OFF'}",
+            f"Trailing SL: {s.trailing_stop_loss_pct}% trailing"
             if s.trailing_stop_loss_pct
-            else "Stop loss: OFF",
-            f"Min edge: {s.min_edge:.2%}",
-            f"Poll: {s.poll_interval:.1f}s",
+            else "Trailing SL: OFF",
         ]
         for line in lines:
             self.console.info(line)

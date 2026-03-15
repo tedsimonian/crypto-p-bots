@@ -619,16 +619,10 @@ class BotDashboard:
         tbl.add_column("Value", width=18, no_wrap=True)
         tbl.add_column("Info", style="dim", ratio=1)
 
-        def _val(v: Any, fmt: str = "", suffix: str = "") -> Text:
-            """Format a config value as styled Text."""
-            if v is None:
-                return Text("OFF", style="dim")
-            if fmt:
-                return Text(f"{v:{fmt}}{suffix}")
-            return Text(f"{v}{suffix}")
-
         def _pct(v: Any) -> Text:
-            return _val(v, ".1f", "%") if v is not None else Text("OFF", style="dim")
+            if v is not None:
+                return Text(f"{v:.1f}%")
+            return Text("OFF", style="dim")
 
         def _usd(v: Any) -> Text:
             if v is None:
@@ -644,7 +638,7 @@ class BotDashboard:
                 "",
             )
 
-        # \u2500\u2500 Mode \u2500\u2500
+        # ── Mode ──
         mode = "PAPER" if cfg.get("paper_mode", True) else "LIVE"
         tbl.add_row(
             "",
@@ -652,146 +646,61 @@ class BotDashboard:
             "Simulated or real-money trading",
         )
 
-        # \u2500\u2500 Sizing \u2500\u2500
+        # ── Sizing ──
         _section("Sizing")
         risk_pct = cfg.get("risk_pct")
         if risk_pct is not None:
             tbl.add_row(
-                "risk",
+                "--risk",
                 Text(f"{risk_pct:.1f}%", style="bold yellow"),
                 "% of balance risked per trade",
             )
         tbl.add_row(
-            "amount", _usd(cfg.get("trade_amount")), "Fixed $ per trade (if no risk %)"
+            "--min-position",
+            _usd(cfg.get("trade_amount")),
+            "Minimum USD per trade",
         )
         tbl.add_row(
-            "edge",
-            Text(f"{cfg.get('min_edge', 0):.0%}"),
-            "Min edge needed to enter a trade",
-        )
-        tbl.add_row(
-            "max-pos",
+            "--max-position",
             _usd(cfg.get("max_position_per_market")),
             "Max $ exposure per market",
         )
-        tbl.add_row(
-            "reinvest",
-            Text(f"{cfg.get('profit_reinvest_pct', 70):.0f}%"),
-            "% of profits added to max pos",
-        )
 
-        # \u2500\u2500 Protection \u2500\u2500
+        # ── Protection ──
         _section("Protection")
+        sl_on = cfg.get("stop_loss", False)
         tbl.add_row(
-            "stop-loss",
-            _pct(cfg.get("trailing_stop_loss_pct")),
-            "Sell all if value drops X% from peak",
+            "--stop-loss",
+            Text("ON", style="bold green") if sl_on else Text("OFF", style="dim"),
+            "Trailing stop-loss",
         )
-        tbl.add_row(
-            "stop-win",
-            _pct(cfg.get("trailing_stop_win_pct")),
-            "Sell if profit pulls back X% from peak",
-        )
-        tbl.add_row(
-            "pp-stop",
-            _pct(cfg.get("per_position_stop_loss_pct")),
-            "Sell single position losing X%",
-        )
-
-        hl_pct = cfg.get("hard_loss_limit_pct")
-        hl_usd = cfg.get("hard_loss_limit_usd")
-        if hl_pct is not None or hl_usd is not None:
-            parts: List[str] = []
-            if hl_pct is not None:
-                parts.append(f"{hl_pct:.1f}%")
-            if hl_usd is not None:
-                parts.append(format_usd(hl_usd))
+        if sl_on:
             tbl.add_row(
-                "hard-loss",
-                Text(" / ".join(parts), style="red"),
-                "Shut down after losing this much",
+                "--trailing-sl",
+                _pct(cfg.get("trailing_stop_loss_pct")),
+                "Sell when value drops X% from peak",
             )
-        else:
-            tbl.add_row(
-                "hard-loss",
-                Text("OFF", style="dim"),
-                "Shut down after losing this much",
-            )
-
-        min_bal = cfg.get("min_balance")
         min_bal_pct = cfg.get("min_balance_pct")
-        if min_bal is not None or min_bal_pct is not None:
-            parts_mb: List[str] = []
-            if min_bal is not None:
-                parts_mb.append(format_usd(min_bal))
-            if min_bal_pct is not None:
-                parts_mb.append(f"{min_bal_pct:.0f}%")
-            tbl.add_row(
-                "min-balance",
-                Text(" / ".join(parts_mb), style="red"),
-                "Shut down if balance drops here",
-            )
-        else:
-            tbl.add_row(
-                "min-balance",
-                Text("OFF", style="dim"),
-                "Shut down if balance drops here",
-            )
-
         tbl.add_row(
-            "max-failures",
-            Text(str(cfg.get("max_order_failures", 5))),
-            "Skip market after N failed orders",
+            "--min-balance",
+            _pct(min_bal_pct),
+            "Shut down below % of peak balance",
         )
 
-        # \u2500\u2500 Take Profit \u2500\u2500
+        # ── Take Profit ──
         _section("Take Profit")
+        tp_on = cfg.get("take_profit", False)
         tbl.add_row(
-            "tp", _pct(cfg.get("take_profit_pct")), "Sell when profit exceeds X%"
+            "--take-profit",
+            Text("ON", style="bold green") if tp_on else Text("OFF", style="dim"),
+            "Take profit on winning positions",
         )
-        tbl.add_row(
-            "tp-final",
-            _pct(cfg.get("take_profit_pct_final")),
-            "Level 2: sell remainder at X%",
-        )
-        tbl.add_row(
-            "tp-partial",
-            Text(f"{cfg.get('take_profit_partial_pct', 50):.0f}%"),
-            "% of position sold at level 1",
-        )
-        tbl.add_row(
-            "tp-ceiling",
-            Text(f"{cfg.get('take_profit_price_ceiling', 0.85):.2f}"),
-            "Force sell if token price hits this",
-        )
-        tbl.add_row(
-            "trailing-tp",
-            _pct(cfg.get("trailing_take_profit_pct")),
-            "Trail peak profit, sell on X% pullback",
-        )
-        tbl.add_row(
-            "tp-cooldown",
-            Text(f"{cfg.get('tp_cooldown_seconds', 0):.0f}s"),
-            "Wait before re-entering after TP",
-        )
-
-        # \u2500\u2500 Other \u2500\u2500
-        _section("Other")
-        tbl.add_row(
-            "hold-exit-loss",
-            Text(f"{cfg.get('hold_exit_loss_pct', 12):.1f}%"),
-            "Exit HOLD positions losing X%",
-        )
-        tbl.add_row(
-            "hold-exit-time",
-            Text(f"{cfg.get('hold_exit_time_threshold', 120)}s"),
-            "Exit HOLD with <Ns left + any loss",
-        )
-        tbl.add_row(
-            "poll",
-            Text(f"{cfg.get('poll_interval', 10):.1f}s"),
-            "Seconds between market checks",
-        )
+        if tp_on:
+            tbl.add_row(
+                "--trailing-tp",
+                _pct(cfg.get("trailing_take_profit_pct")),
+                "Trail peak profit, sell on X% pullback",
+            )
 
         return Panel(tbl, title="[bold cyan]Config[/bold cyan]")
 

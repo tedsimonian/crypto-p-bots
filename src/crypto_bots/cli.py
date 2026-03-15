@@ -187,17 +187,10 @@ def _build_settings(
     kwargs["trade_amount"] = min_position
     kwargs["max_position_per_market"] = max_position
     kwargs["min_balance_pct"] = min_balance
-
-    if take_profit:
-        kwargs["trailing_take_profit_pct"] = trailing_tp
-    else:
-        kwargs["take_profit_pct"] = None
-        kwargs["trailing_take_profit_pct"] = None
-
-    if stop_loss:
-        kwargs["trailing_stop_loss_pct"] = trailing_sl
-    else:
-        kwargs["trailing_stop_loss_pct"] = None
+    kwargs["take_profit"] = take_profit
+    kwargs["trailing_take_profit_pct"] = trailing_tp if take_profit else None
+    kwargs["stop_loss"] = stop_loss
+    kwargs["trailing_stop_loss_pct"] = trailing_sl if stop_loss else None
 
     return Settings(**kwargs)
 
@@ -225,10 +218,9 @@ def _print_banner(bot: str, settings: Settings, console: BotConsole) -> None:
 
 
 def _take_profit_text(settings: Settings) -> str:
-    """Format the take-profit settings for display."""
-    if settings.take_profit_pct is None:
+    if not settings.take_profit:
         return "OFF"
-    parts: list[str] = [f"at {settings.take_profit_pct:.1f}%"]
+    parts: list[str] = ["ON"]
     if settings.trailing_take_profit_pct is not None:
         parts.append(f"trailing {settings.trailing_take_profit_pct:.1f}%")
     return ", ".join(parts)

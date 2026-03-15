@@ -54,15 +54,14 @@ class Settings:
     paper_mode: bool = True
     verbose: bool = False
 
-    # Position sizing (risk-pct is the primary sizing method)
     risk_pct: Optional[float] = 2.0
-    trade_amount: float = 1.0  # acts as minimum position size
+    trade_amount: float = 1.0
     max_position_per_market: float = 100.0
     min_balance_pct: Optional[float] = 50.0
 
-    # Take-profit & stop-loss
-    take_profit_pct: Optional[float] = 15.0
+    take_profit: bool = False
     trailing_take_profit_pct: Optional[float] = None
+    stop_loss: bool = False
     trailing_stop_loss_pct: Optional[float] = None
 
     # ── Env-only trading parameters ──────────────────────────────────
@@ -70,20 +69,6 @@ class Settings:
     heartbeat_interval: float = 5.0
     poll_interval: float = 10.0
     max_order_failures: int = 5
-
-    # ── Internal defaults (not configurable — used by bot logic) ─────
-    profit_reinvest_pct: float = 70.0
-    trailing_stop_win_pct: Optional[float] = None
-    hard_loss_limit_pct: Optional[float] = None
-    hard_loss_limit_usd: Optional[float] = None
-    per_position_stop_loss_pct: Optional[float] = 20.0
-    hold_exit_loss_pct: float = 12.0
-    hold_exit_time_threshold: int = 120
-    take_profit_pct_final: Optional[float] = None
-    take_profit_partial_pct: float = 50.0
-    take_profit_price_ceiling: float = 0.85
-    tp_cooldown_seconds: float = 0.0
-    min_balance: Optional[float] = None
 
     # ── Strategy tuning (env-configurable) ───────────────────────────
     vol_regime_lookback_seconds: float = 120.0

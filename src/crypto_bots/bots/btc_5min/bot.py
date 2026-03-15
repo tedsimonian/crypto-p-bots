@@ -85,9 +85,7 @@ class BTC5MinBot(BaseBot):
         self._stopped_out_directions: set[str] = (
             set()
         )  # directions that hit stop-loss this market
-        self._tp_cooldown: dict[
-            str, float
-        ] = {}  # direction -> monotonic ts of last take-profit exit
+
         self._tp_entry_prices: dict[
             str, float
         ] = {}  # direction -> entry price of last TP'd position
@@ -121,7 +119,7 @@ class BTC5MinBot(BaseBot):
         # Hard loss limit tracking
         self._starting_balance: float = 0.0
         self._peak_balance: float = 0.0  # high-water mark for min_balance_pct
-        self._hard_loss_triggered: str = ""  # reason or empty
+
         self._last_known_balance: float = 0.0  # cached for API failure fallback
         self._balance_cache_time: float = (
             0.0  # monotonic timestamp of last successful fetch
@@ -197,10 +195,10 @@ class BTC5MinBot(BaseBot):
             trade_amount=self.settings.trade_amount,
             max_position=self.settings.max_position_per_market,
             min_edge=self.settings.min_edge,
-            take_profit_pct=self.settings.take_profit_pct,
-            take_profit_ceiling=self.settings.take_profit_price_ceiling,
-            stop_loss_pct=self.settings.per_position_stop_loss_pct,
-            hold_exit_loss_pct=self.settings.hold_exit_loss_pct,
+            take_profit_pct=15.0,
+            take_profit_ceiling=0.85,
+            stop_loss_pct=20.0,
+            hold_exit_loss_pct=12.0,
             starting_balance=self._starting_balance,
         )
 
@@ -272,7 +270,6 @@ class BTC5MinBot(BaseBot):
 
             if self._market_is_closed(self.current_market):
                 self._resolve_and_print_market()
-                self._check_hard_loss_limit()
                 self._check_min_balance()
                 self._rotate_market()
                 continue
@@ -290,7 +287,6 @@ class BTC5MinBot(BaseBot):
             # --- Phase 3: resolve & rotate (prints normally) ---
             if self.current_market is not None:
                 self._resolve_and_print_market()
-                self._check_hard_loss_limit()
                 self._check_min_balance()
             self._rotate_market()
 
@@ -487,8 +483,6 @@ class BTC5MinBot(BaseBot):
             self._last_periodic_check = now
             # WS subscription health check
             self._ensure_ws_subscription()
-            # Hard loss limit (balance check)
-            self._check_hard_loss_limit()
 
     # ------------------------------------------------------------------
     # _run_market_loop helpers
@@ -1145,7 +1139,7 @@ class BTC5MinBot(BaseBot):
         if isinstance(engine, PaperTradingEngine):
             pnl = engine.get_total_pnl()
         if pnl > 0:
-            reinvestable = pnl * (self.settings.profit_reinvest_pct / 100.0)
+            reinvestable = pnl * (70.0 / 100.0)
             return base + reinvestable
         return base
 
@@ -1258,12 +1252,6 @@ class BTC5MinBot(BaseBot):
 
         if target_dir in self._stopped_out_directions:
             return False
-
-        tp_cd = self.settings.tp_cooldown_seconds
-        if tp_cd > 0:
-            tp_ts = self._tp_cooldown.get(target_dir, 0.0)
-            if now_mono - tp_ts < tp_cd:
-                return False
 
         if target_dir in self._tp_entry_prices:
             tp_orig_entry = self._tp_entry_prices[target_dir]
@@ -1495,9 +1483,10 @@ class BTC5MinBot(BaseBot):
 
         Returns True if a stop was triggered (caller should sell).
         """
+        if not self.settings.stop_loss:
+            return False
         tsl = self.settings.trailing_stop_loss_pct
-        tsw = self.settings.trailing_stop_win_pct
-        if tsl is None and tsw is None:
+        if tsl is None:
             return False
 
         positions = self._positions_for_market(market)
@@ -1541,19 +1530,6 @@ class BTC5MinBot(BaseBot):
                 self.trailing_stop_triggered = (
                     f"Stop loss: value dropped {drop_pct:.1f}% from peak "
                     f"(threshold {tsl:.1f}%)"
-                )
-                return True
-
-        # --- trailing stop WIN ---
-        if tsw is not None and self.peak_position_profit > 0 and total_cost > 0:
-            # Profit pullback as % of cost basis.
-            profit_pullback_pct = (
-                (self.peak_position_profit - profit) / total_cost * 100.0
-            )
-            if profit_pullback_pct >= tsw:
-                self.trailing_stop_triggered = (
-                    f"Stop win: profit pulled back {profit_pullback_pct:.1f}% "
-                    f"of cost from peak (threshold {tsw:.1f}%)"
                 )
                 return True
 
@@ -1626,9 +1602,7 @@ class BTC5MinBot(BaseBot):
 
     def _check_per_position_stops(self, market: MarketInfo, live: Live) -> None:
         """Sell any individual position whose loss exceeds the per-position stop."""
-        threshold = self.settings.per_position_stop_loss_pct
-        if threshold is None:
-            threshold = 30.0
+        threshold = 20.0
 
         positions = self._positions_for_market(market)
         if not positions:
@@ -1716,15 +1690,12 @@ class BTC5MinBot(BaseBot):
 
         In the last 150 seconds, profit thresholds are halved.
         """
-        tp_pct = self.settings.take_profit_pct
-        ceiling = self.settings.take_profit_price_ceiling
-        tp_final = self.settings.take_profit_pct_final
-        partial_pct = self.settings.take_profit_partial_pct
-        trailing_tp = self.settings.trailing_take_profit_pct
-
-        # Feature is disabled if no percentage threshold is configured
-        if tp_pct is None:
+        if not self.settings.take_profit:
             return
+
+        tp_pct = 15.0
+        ceiling = 0.85
+        trailing_tp = self.settings.trailing_take_profit_pct
 
         positions = self._positions_for_market(market)
         if not positions:
@@ -1732,15 +1703,10 @@ class BTC5MinBot(BaseBot):
 
         seconds_remaining = self._seconds_remaining(market)
 
-        # Time-adjusted thresholds: halve in the last 150s
         time_factor = 0.5 if seconds_remaining < 150 else 1.0
         effective_tp1 = tp_pct * time_factor
-        effective_tp2 = (tp_final * time_factor) if tp_final is not None else None
         tp1_frac = effective_tp1 / 100.0
-        tp2_frac = (effective_tp2 / 100.0) if effective_tp2 is not None else None
-        has_level_2 = tp2_frac is not None
 
-        # Current signal for reversal detection
         current_action = (
             self.last_decision.action if self.last_decision is not None else "HOLD"
         )
@@ -1753,11 +1719,7 @@ class BTC5MinBot(BaseBot):
                 ceiling,
                 trailing_tp,
                 tp1_frac,
-                tp2_frac,
                 effective_tp1,
-                effective_tp2,
-                has_level_2,
-                partial_pct,
             )
 
         self._update_dashboard(live)
@@ -1770,11 +1732,7 @@ class BTC5MinBot(BaseBot):
         ceiling: float,
         trailing_tp: float | None,
         tp1_frac: float,
-        tp2_frac: float | None,
         effective_tp1: float,
-        effective_tp2: float | None,
-        has_level_2: bool,
-        partial_pct: float,
     ) -> None:
         if pos.direction == "UP":
             current_price = self.last_market_odds.get("up_probability", 0.5)
@@ -1824,7 +1782,6 @@ class BTC5MinBot(BaseBot):
                 pnl_pct,
                 current_price,
                 trailing_tp,
-                has_level_2,
             )
             return
 
@@ -1836,11 +1793,7 @@ class BTC5MinBot(BaseBot):
             pnl_pct,
             current_price,
             tp1_frac,
-            tp2_frac,
             effective_tp1,
-            effective_tp2,
-            has_level_2,
-            partial_pct,
             trailing_tp,
         )
 
@@ -1852,7 +1805,6 @@ class BTC5MinBot(BaseBot):
         pnl_pct: float,
         current_price: float,
         trailing_tp: float | None,
-        has_level_2: bool,
     ) -> None:
         peak = self._tp_trailing_peak.get(pos_key, pnl_pct)
         peak = max(peak, pnl_pct)
@@ -1863,12 +1815,11 @@ class BTC5MinBot(BaseBot):
         trailing_drop = peak - pnl_pct
         trailing_frac = trailing_tp / 100.0
         if trailing_drop >= trailing_frac:
-            level_label = "Level 2" if has_level_2 else ""
             reason = (
-                f"{level_label} trailing TP: profit dropped "
+                f"Trailing TP: profit dropped "
                 f"{pnl_pct:.1%} from peak {peak:.1%} "
                 f"(pullback {trailing_drop:.1%} >= {trailing_tp:.1f}%)"
-            ).strip()
+            )
             self._execute_tp_sell(market, pos, current_price, pos.size, reason)
             self._tp_trailing_active.pop(pos_key, None)
             self._tp_trailing_peak.pop(pos_key, None)
@@ -1882,22 +1833,11 @@ class BTC5MinBot(BaseBot):
         pnl_pct: float,
         current_price: float,
         tp1_frac: float,
-        tp2_frac: float | None,
         effective_tp1: float,
-        effective_tp2: float | None,
-        has_level_2: bool,
-        partial_pct: float,
         trailing_tp: float | None,
     ) -> None:
         if 1 not in levels_hit and pnl_pct >= tp1_frac:
-            if has_level_2:
-                shares = pos.size * (partial_pct / 100.0)
-                reason = (
-                    f"Level 1: profit {pnl_pct:.1%} >= "
-                    f"{effective_tp1:.1f}% \u2014 selling {partial_pct:.0f}%"
-                )
-                self._execute_tp_sell(market, pos, current_price, shares, reason)
-            elif trailing_tp is not None:
+            if trailing_tp is not None:
                 self._tp_trailing_active[pos_key] = True
                 self._tp_trailing_peak[pos_key] = pnl_pct
                 self.console.info(
@@ -1908,29 +1848,6 @@ class BTC5MinBot(BaseBot):
                 reason = f"profit {pnl_pct:.1%} >= {effective_tp1:.1f}% threshold"
                 self._execute_tp_sell(market, pos, current_price, pos.size, reason)
             levels_hit.add(1)
-            self._tp_levels_hit[pos_key] = levels_hit
-            return
-
-        if (
-            has_level_2
-            and 1 in levels_hit
-            and 2 not in levels_hit
-            and tp2_frac is not None
-            and pnl_pct >= tp2_frac
-        ):
-            if trailing_tp is not None:
-                self._tp_trailing_active[pos_key] = True
-                self._tp_trailing_peak[pos_key] = pnl_pct
-                self.console.info(
-                    f"Take profit: {pos.direction} profit {pnl_pct:.1%} "
-                    f">= {effective_tp2:.1f}% (L2) \u2014 trailing mode activated"
-                )
-            else:
-                reason = (
-                    f"Level 2: profit {pnl_pct:.1%} >= {effective_tp2:.1f}% threshold"
-                )
-                self._execute_tp_sell(market, pos, current_price, pos.size, reason)
-            levels_hit.add(2)
             self._tp_levels_hit[pos_key] = levels_hit
 
     def _execute_tp_sell(
@@ -1976,10 +1893,7 @@ class BTC5MinBot(BaseBot):
                         signal_score=_snap["signal_score"],
                         phase=_snap["phase"],
                     )
-                # Record take-profit cooldown to prevent immediate re-entry.
-                self._tp_cooldown[pos.direction] = time.monotonic()
-                # Track the entry price of the TP'd position so we only
-                # re-enter if the token price drops back to this level.
+
                 self._tp_entry_prices[pos.direction] = pos.entry_price
             elif isinstance(self.execution_engine, OrderManager):
                 if is_partial:
@@ -2020,8 +1934,8 @@ class BTC5MinBot(BaseBot):
             return
 
         seconds_remaining = self._seconds_remaining(market)
-        loss_threshold = self.settings.hold_exit_loss_pct / 100.0
-        time_threshold = self.settings.hold_exit_time_threshold
+        loss_threshold = 12.0 / 100.0
+        time_threshold = 120
 
         for pos in positions:
             if pos.direction == "UP":
@@ -2042,7 +1956,7 @@ class BTC5MinBot(BaseBot):
                 continue
 
             reason = (
-                f"loss {abs(pnl_pct):.1%} > {self.settings.hold_exit_loss_pct}%"
+                f"loss {abs(pnl_pct):.1%} > 12.0%"
                 if loss_exit
                 else f"{seconds_remaining}s remaining with {pnl_pct:+.1%} loss"
             )
@@ -2256,7 +2170,6 @@ class BTC5MinBot(BaseBot):
             self.trade_logger.end_market(
                 outcome=self._determine_outcome(),
             )
-        self._check_hard_loss_limit()
 
     def _rotate_market(self) -> None:
         """Reset per-market state for the next market rotation."""
@@ -2280,7 +2193,6 @@ class BTC5MinBot(BaseBot):
         self._market_buy_count.clear()
         self._recent_up_prices.clear()
         self._stopped_out_directions.clear()
-        self._tp_cooldown.clear()
         self._tp_entry_prices.clear()
         self._signal_state = "NEUTRAL"
         self._signal_confirming_from = "NEUTRAL"
@@ -2533,28 +2445,15 @@ class BTC5MinBot(BaseBot):
             "config": {
                 "paper_mode": self.settings.paper_mode,
                 "trade_amount": self.settings.trade_amount,
-                "min_edge": self.settings.min_edge,
                 "max_position_per_market": self.settings.max_position_per_market,
                 "trailing_stop_loss_pct": self.settings.trailing_stop_loss_pct,
-                "trailing_stop_win_pct": self.settings.trailing_stop_win_pct,
-                "poll_interval": self.settings.poll_interval,
-                "hard_loss_limit_pct": self.settings.hard_loss_limit_pct,
-                "hard_loss_limit_usd": self.settings.hard_loss_limit_usd,
                 "risk_pct": self.settings.risk_pct,
-                "min_balance": self.settings.min_balance,
                 "min_balance_pct": self.settings.min_balance_pct,
-                "peak_balance": self._peak_balance,
-                "per_position_stop_loss_pct": self.settings.per_position_stop_loss_pct,
-                "hold_exit_loss_pct": self.settings.hold_exit_loss_pct,
-                "hold_exit_time_threshold": self.settings.hold_exit_time_threshold,
-                "take_profit_pct": self.settings.take_profit_pct,
-                "take_profit_pct_final": self.settings.take_profit_pct_final,
-                "take_profit_partial_pct": self.settings.take_profit_partial_pct,
-                "take_profit_price_ceiling": self.settings.take_profit_price_ceiling,
+                "take_profit": self.settings.take_profit,
                 "trailing_take_profit_pct": self.settings.trailing_take_profit_pct,
-                "tp_cooldown_seconds": self.settings.tp_cooldown_seconds,
-                "profit_reinvest_pct": self.settings.profit_reinvest_pct,
-                "max_order_failures": self.settings.max_order_failures,
+                "stop_loss": self.settings.stop_loss,
+                "min_edge": self.settings.min_edge,
+                "poll_interval": self.settings.poll_interval,
             },
             "command_input": self.command_input,
         }
@@ -2678,55 +2577,25 @@ class BTC5MinBot(BaseBot):
 
     def _append_risk_entries(self, entries: list[tuple[str, str, str] | None]) -> None:
         tsl = self.settings.trailing_stop_loss_pct
-        tsw = self.settings.trailing_stop_win_pct
         has_risk_entries = (
-            (tsl is not None or tsw is not None)
-            or self.settings.hard_loss_limit_pct is not None
-            or self.settings.hard_loss_limit_usd is not None
+            tsl is not None
             or self.settings.risk_pct is not None
-            or self.settings.min_balance is not None
             or self.settings.min_balance_pct is not None
         )
         if has_risk_entries and entries:
             entries.append(None)
 
-        if tsl is not None or tsw is not None:
+        if tsl is not None:
             if self.trailing_stop_triggered:
                 entries.append(("STOP FIRED", self.trailing_stop_triggered, "bold red"))
             elif self.peak_position_value > 0:
                 parts = [f"Peak ${self.peak_position_value:.2f}"]
                 if self.peak_position_profit > 0:
                     parts.append(f"Profit ${self.peak_position_profit:.2f}")
-                if tsl is not None:
-                    parts.append(f"SL {tsl:.1f}%")
-                if tsw is not None:
-                    parts.append(f"SW {tsw:.1f}%")
+                parts.append(f"SL {tsl:.1f}%")
                 entries.append(("Trailing", "  \u2502  ".join(parts), "magenta"))
             else:
-                stops = []
-                if tsl is not None:
-                    stops.append(f"loss {tsl:.1f}%")
-                if tsw is not None:
-                    stops.append(f"win {tsw:.1f}%")
-                entries.append(("Trailing", f"{', '.join(stops)} (waiting)", "dim"))
-
-        hl_pct = self.settings.hard_loss_limit_pct
-        hl_usd = self.settings.hard_loss_limit_usd
-        if hl_pct is not None or hl_usd is not None:
-            if self._hard_loss_triggered:
-                entries.append(("HARD LOSS", self._hard_loss_triggered, "bold red"))
-            else:
-                parts_hl: list[str] = []
-                if hl_pct is not None:
-                    threshold_usd = self._starting_balance * hl_pct / 100.0
-                    parts_hl.append(f"{hl_pct:.1f}% (${threshold_usd:.2f})")
-                if hl_usd is not None:
-                    parts_hl.append(f"${hl_usd:.2f}")
-                total_pnl_now = 0.0
-                if isinstance(self.execution_engine, PaperTradingEngine):
-                    total_pnl_now = self.execution_engine.get_total_pnl()
-                val = f"{' / '.join(parts_hl)}  \u2502  PnL ${total_pnl_now:+.2f}"
-                entries.append(("Hard Loss", val, "red"))
+                entries.append(("Trailing", f"loss {tsl:.1f}% (waiting)", "dim"))
 
         if self.settings.risk_pct is not None:
             cur_bal = self._get_current_balance()
@@ -2739,31 +2608,21 @@ class BTC5MinBot(BaseBot):
                 )
             )
 
-        if (
-            self.settings.min_balance is not None
-            or self.settings.min_balance_pct is not None
-        ):
+        if self.settings.min_balance_pct is not None:
             cur_bal = self._get_current_balance()
             eff_floor = self._get_effective_min_balance()
             floor_val = eff_floor if eff_floor is not None else 0.0
             headroom = cur_bal - floor_val
-            parts_mb: list[str] = []
-            if self.settings.min_balance is not None:
-                parts_mb.append(f"${self.settings.min_balance:,.2f}")
-            if self.settings.min_balance_pct is not None:
-                pct_floor = (
-                    self._peak_balance * self.settings.min_balance_pct / 100.0
-                    if self._peak_balance > 0
-                    else 0.0
-                )
-                parts_mb.append(
-                    f"{self.settings.min_balance_pct:.0f}%=${format_usd(pct_floor)}"
-                )
+            pct_floor = (
+                self._peak_balance * self.settings.min_balance_pct / 100.0
+                if self._peak_balance > 0
+                else 0.0
+            )
             h_style = "green" if headroom > 50 else "yellow" if headroom > 10 else "red"
             entries.append(
                 (
                     "Min Bal",
-                    f"{' / '.join(parts_mb)}  \u2502  Room ${headroom:,.2f}",
+                    f"{self.settings.min_balance_pct:.0f}%=${format_usd(pct_floor)}  \u2502  Room ${headroom:,.2f}",
                     h_style,
                 )
             )
@@ -2789,65 +2648,6 @@ class BTC5MinBot(BaseBot):
                 "No internet connection detected. Please check your network and try again."
             )
             raise RuntimeError("Internet connectivity check failed")
-
-    # ------------------------------------------------------------------
-    # Hard loss limit logic
-    # ------------------------------------------------------------------
-
-    def _check_hard_loss_limit(self) -> None:
-        """Check if cumulative losses have breached the hard loss limit.
-
-        Compares total realized PnL (paper) or balance drawdown (live)
-        against the configured threshold.  If breached, logs a clear
-        message and signals the bot to shut down gracefully.
-        """
-        hl_pct = self.settings.hard_loss_limit_pct
-        hl_usd = self.settings.hard_loss_limit_usd
-        if hl_pct is None and hl_usd is None:
-            return  # feature disabled
-
-        # Determine current loss amount.
-        loss_amount = 0.0
-        if isinstance(self.execution_engine, PaperTradingEngine):
-            total_pnl = self.execution_engine.get_total_pnl()
-            if total_pnl < 0:
-                loss_amount = abs(total_pnl)
-        elif isinstance(self.execution_engine, OrderManager):
-            current_balance = self._get_current_balance()
-            if current_balance <= 0:
-                return  # can't check right now, skip
-            if self._starting_balance > 0 and current_balance < self._starting_balance:
-                loss_amount = self._starting_balance - current_balance
-
-        if loss_amount <= 0:
-            return
-
-        # Check percentage threshold.
-        if hl_pct is not None and self._starting_balance > 0:
-            threshold_usd = self._starting_balance * hl_pct / 100.0
-            if loss_amount >= threshold_usd:
-                self._hard_loss_triggered = (
-                    f"Lost ${loss_amount:.2f} ({loss_amount / self._starting_balance * 100:.1f}% "
-                    f"of ${self._starting_balance:.2f} starting capital) — "
-                    f"limit was {hl_pct:.1f}% (${threshold_usd:.2f})"
-                )
-                self._initiate_hard_loss_shutdown()
-                return
-
-        # Check flat USD threshold.
-        if hl_usd is not None:
-            if loss_amount >= hl_usd:
-                self._hard_loss_triggered = (
-                    f"Lost ${loss_amount:.2f} — limit was ${hl_usd:.2f}"
-                )
-                self._initiate_hard_loss_shutdown()
-                return
-
-    def _initiate_hard_loss_shutdown(self) -> None:
-        """Log the hard loss event and trigger graceful shutdown."""
-        self.console.error(f"HARD LOSS LIMIT REACHED — {self._hard_loss_triggered}")
-        self.console.warning("Bot is shutting down to protect remaining capital.")
-        self._shutdown_event.set()
 
     # ------------------------------------------------------------------
     # Dynamic risk sizing & minimum balance helpers
@@ -2891,21 +2691,10 @@ class BTC5MinBot(BaseBot):
         return 0.0
 
     def _get_effective_min_balance(self) -> float | None:
-        """Compute the effective min-balance floor.
-
-        Takes the *higher* of:
-          - flat USD floor (--min-balance)
-          - percentage of peak balance (--min-balance-pct)
-
-        Returns None when neither is configured.
-        """
-        flat = self.settings.min_balance
         pct = self.settings.min_balance_pct
-        if flat is None and pct is None:
+        if pct is None:
             return None
         candidates: list[float] = []
-        if flat is not None:
-            candidates.append(flat)
         if pct is not None and self._peak_balance > 0:
             candidates.append(self._peak_balance * pct / 100.0)
         return max(candidates) if candidates else None
