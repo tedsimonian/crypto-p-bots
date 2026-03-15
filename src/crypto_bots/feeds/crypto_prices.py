@@ -3,9 +3,9 @@
 Connects to the Real-Time Data Socket at:
     wss://ws-live-data.polymarket.com
 
-Subscribes to ``crypto_prices`` topic (Binance source) for real-time
-BTC/USDT price updates.  This is the same data source Polymarket uses
-for its crypto prediction markets so it matches their resolution price.
+Subscribes to ``crypto_prices_chainlink`` topic for real-time BTC/USD
+price updates.  Polymarket crypto prediction markets resolve against
+Chainlink oracle prices, so this source matches their resolution price.
 
 Thread-safe — all public getters acquire the internal lock before reading.
 """
@@ -33,25 +33,14 @@ _WS_URL = "wss://ws-live-data.polymarket.com"
 _PING_INTERVAL = 4  # seconds — server expects PING every 5s
 
 
+_CHAINLINK_TOPIC = "crypto_prices_chainlink"
+
+
 class CryptoPriceFeed:
-    """Real-time BTC price via Polymarket's RTDS WebSocket.
-
-    Maintains a rolling buffer of price snapshots and exposes the latest
-    BTC price.  Works alongside the existing ``BinanceFeed`` — this feed
-    provides sub-second price updates from Polymarket's own data pipeline
-    so the dashboard always shows what Polymarket sees.
-
-    Usage::
-
-        feed = CryptoPriceFeed(symbol="btcusdt")
-        feed.start()
-
-        price = feed.get_current_price()   # latest BTC price
-        feed.stop()
-    """
+    """Real-time BTC price via Polymarket's RTDS Chainlink feed."""
 
     def __init__(
-        self, symbol: str = "btcusdt", *, trade_logger: TradeLogger | None = None
+        self, symbol: str = "btc/usd", *, trade_logger: TradeLogger | None = None
     ) -> None:
         self.symbol = symbol.lower()
         self._lock = threading.Lock()
@@ -223,9 +212,9 @@ class CryptoPriceFeed:
                 "action": "subscribe",
                 "subscriptions": [
                     {
-                        "topic": "crypto_prices",
-                        "type": "update",
-                        "filters": self.symbol,
+                        "topic": _CHAINLINK_TOPIC,
+                        "type": "*",
+                        "filters": json.dumps({"symbol": self.symbol}),
                     }
                 ],
             }
@@ -253,7 +242,7 @@ class CryptoPriceFeed:
         topic = data.get("topic", "")
         msg_type = data.get("type", "")
 
-        if topic == "crypto_prices" and msg_type == "update":
+        if topic == _CHAINLINK_TOPIC and msg_type == "update":
             payload = data.get("payload", {})
             symbol = payload.get("symbol", "")
             if symbol.lower() == self.symbol:

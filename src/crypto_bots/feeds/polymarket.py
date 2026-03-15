@@ -514,11 +514,11 @@ class PolymarketFeed:
             )
             self._initial_subscribe_sent = True
         else:
-            # Dynamic subscription update on existing connection
             msg = json.dumps(
                 {
                     "operation": "subscribe",
                     "assets_ids": asset_ids,
+                    "custom_feature_enabled": True,
                 }
             )
         try:
@@ -582,21 +582,6 @@ class PolymarketFeed:
                     self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
-            elif asset_id == self._token_id_no:
-                if best_bid > 0:
-                    self._best_bid_no = best_bid
-                if best_ask > 0:
-                    self._best_ask_no = best_ask
-                self._last_price_update = time.monotonic()
-                self._resubscribe_failures = 0
-                logger.info(
-                    "WS best_bid_ask NO: raw bid=%.4f ask=%.4f → stored bid=%.4f ask=%.4f → dn=%.4f",
-                    best_bid,
-                    best_ask,
-                    self._best_bid_no,
-                    self._best_ask_no,
-                    self._last_good_dn_price,
-                )
         # Fire callback outside the lock
         cb = self.on_price_update
         if cb is not None:
@@ -645,22 +630,6 @@ class PolymarketFeed:
                     self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
-            elif asset_id == self._token_id_no:
-                if best_bid > 0:
-                    self._best_bid_no = best_bid
-                if best_ask > 0:
-                    self._best_ask_no = best_ask
-                self._last_price_update = time.monotonic()
-                self._resubscribe_failures = 0
-                logger.info(
-                    "WS book NO: levels=%d/%d best bid=%.4f ask=%.4f → stored bid=%.4f ask=%.4f",
-                    len(bids),
-                    len(asks),
-                    best_bid,
-                    best_ask,
-                    self._best_bid_no,
-                    self._best_ask_no,
-                )
         # Fire callback outside the lock
         cb = self.on_price_update
         if cb is not None:

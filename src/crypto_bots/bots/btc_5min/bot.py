@@ -72,6 +72,7 @@ class BTC5MinBot(BaseBot):
 
         self.current_market: MarketInfo | None = None
         self.current_market_entry_price: float | None = None
+        self.beat_price_source: str | None = None  # "market" or "estimate"
         self.current_market_exit_price: float | None = None
         self.skip_current_market: bool = False
         self.trade_logger: TradeLogger | None = None
@@ -224,7 +225,7 @@ class BTC5MinBot(BaseBot):
         time.sleep(2)
 
         self.crypto_feed = CryptoPriceFeed(
-            symbol="btcusdt", trade_logger=self.trade_logger
+            symbol="btc/usd", trade_logger=self.trade_logger
         )
         self.crypto_feed.on_price_update = self._on_btc_price_event
         self.crypto_feed.start()
@@ -362,14 +363,15 @@ class BTC5MinBot(BaseBot):
                         self._build_momentum_note(indicators)
                     )
 
-                # If beat price still not set (no reference in question),
-                # use the first live BTC price we see.
                 if self.current_market_entry_price is None:
                     btc_now = indicators.get("close", 0.0)
                     if btc_now > 0:
                         self.current_market_entry_price = btc_now
-                        # Update the trade log — question text never
-                        # contains a dollar amount so beat_price was 0.
+                        self.beat_price_source = "estimate"
+                        self.console.warning(
+                            f"Beat price unavailable from Polymarket question "
+                            f"— using live BTC ${btc_now:,.2f} as estimate"
+                        )
                         if self.trade_logger:
                             self.trade_logger.update_beat_price(btc_now)
 
@@ -783,8 +785,10 @@ class BTC5MinBot(BaseBot):
         # from the live BTC feed on first tick if the question didn't contain one.
         if self.current_market is not None and self.current_market.reference_price > 0:
             self.current_market_entry_price = self.current_market.reference_price
+            self.beat_price_source = "market"
         else:
             self.current_market_entry_price = None
+            self.beat_price_source = None
         self.current_market_exit_price = None
 
         # Subscribe the Polymarket WebSocket to this market's tokens
@@ -2414,6 +2418,7 @@ class BTC5MinBot(BaseBot):
             "market_status": market_status,
             "btc_price": btc_price,
             "entry_price": self.current_market_entry_price,
+            "beat_price_source": self.beat_price_source,
             "price_change_5min": price_change_5min,
             "up_price": up_price,
             "down_price": down_price,

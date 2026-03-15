@@ -180,7 +180,20 @@ class MarketDiscovery:
         if not raw_markets:
             return None
 
-        return self._parse_market(raw_markets[0], event_neg_risk=event_neg_risk)
+        market = self._parse_market(raw_markets[0], event_neg_risk=event_neg_risk)
+
+        if market is not None and market.reference_price == 0:
+            price = _extract_reference_price(
+                event.get("title", ""), event.get("description", "")
+            )
+            if price > 0:
+                market.reference_price = price
+                logger.debug(
+                    "Beat price $%.2f extracted from event metadata (not market question)",
+                    price,
+                )
+
+        return market
 
     def _parse_market(
         self, raw: dict[str, Any], event_neg_risk: bool = False
@@ -218,7 +231,8 @@ class MarketDiscovery:
             is_active = is_active and accepting
 
         question = raw.get("question", "")
-        reference_price = _extract_reference_price(question)
+        description = raw.get("description", "")
+        reference_price = _extract_reference_price(question, description)
 
         return MarketInfo(
             condition_id=condition_id,
@@ -283,18 +297,23 @@ def _format_market_label(market: MarketInfo) -> str:
 _PRICE_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
 
 
-def _extract_reference_price(question: str) -> float:
-    """Parse the BTC reference/beat price from a market question.
+def _extract_reference_price(*texts: str) -> float:
+    """Parse the BTC reference/beat price from one or more text fields.
 
-    Polymarket question text embeds the beat price, e.g.:
+    Polymarket embeds the beat price in the market question, e.g.:
         'Will the price of Bitcoin ... be above $87,567.05 ...'
 
-    Returns 0.0 if no price could be extracted.
+    Falls back through each text argument in order (question → description
+    → event title → event description) and returns the first price found.
+    Returns 0.0 if no price could be extracted from any source.
     """
-    match = _PRICE_RE.search(question)
-    if match is None:
-        return 0.0
-    try:
-        return float(match.group(1).replace(",", ""))
-    except (ValueError, TypeError):
-        return 0.0
+    for text in texts:
+        if not text:
+            continue
+        match = _PRICE_RE.search(text)
+        if match is not None:
+            try:
+                return float(match.group(1).replace(",", ""))
+            except (ValueError, TypeError):
+                continue
+    return 0.0

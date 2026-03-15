@@ -159,7 +159,18 @@ class DynamicStatusLine:
         entry = s.get("entry_price")
         if entry is not None:
             text.append(sep, style="dim")
-            text.append(f"Beat ${entry:>10,.2f}", style="bold magenta")
+            source = s.get("beat_price_source", "market")
+            if source == "market":
+                text.append(f"Beat ${entry:>10,.2f}", style="bold magenta")
+            else:
+                text.append(f"Beat ~${entry:>10,.2f}", style="yellow")
+            if btc > 0:
+                delta = btc - entry
+                arrow = "\u2191" if delta >= 0 else "\u2193"
+                d_style = "bold green" if delta >= 0 else "bold red"
+                label = "above" if delta >= 0 else "below"
+                text.append(f"  {arrow}", style=d_style)
+                text.append(f" ${abs(delta):,.2f} {label}", style=d_style)
 
     def _render_market_row(self, text: Text) -> None:
         text.append("\n\n")
