@@ -1,6 +1,57 @@
 # CHANGELOG
 
 
+## v0.4.0 (2026-03-15)
+
+### Bug Fixes
+
+- **strategy**: Protect deep-value entries and improve signal accuracy
+  ([`7edcde2`](https://github.com/tedsimonian/crypto-p-bots/commit/7edcde2eb06861c7c8c423cce82bf8ea6c436358))
+
+Audit of paper (56% win rate) vs live (13.6% win rate) trading revealed the bot's stop-loss and
+  take-profit logic was systematically destroying the only viable edge: buying cheap binary tokens
+  and holding to resolution.
+
+Changes: - Exempt entries < $0.35 from 20% per-position stop loss - Exempt entries < $0.30 from
+  take-profit, hold-exit, and exit-window sells - Replace fake RSI proxy (distance-from-beat × 150)
+  with actual BTC 60s price velocity - Remove high-volatility confirmation bypass (was entering
+  without 2-tick confirmation) - Remove 10s order cooldown (inappropriate for real-time 5-min
+  markets) - Reduce max buys per direction from 3 to 1 (hold to resolution, not churn) - Add
+  pre-trade liquidity check (reject when ask_depth < 5× trade_amount)
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+### Features
+
+- **logger**: Add signal bucket analytics and session comparison queries
+  ([`d7ef06c`](https://github.com/tedsimonian/crypto-p-bots/commit/d7ef06c949eb973abc186bb756a45760240e7b67))
+
+Add signal_bucket, decision_price, and slippage_pct columns to the trades table with auto-migration
+  for existing databases. log_trade() now computes signal_bucket (strong/moderate/weak/neutral) and
+  slippage from decision_price.
+
+New query methods: - query_win_rate_by_signal_bucket(): win/loss breakdown by signal strength -
+  query_session_comparison(): paper vs live session performance comparison
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+- **models**: Track decision price and slippage on Trade objects
+  ([`d97dfb3`](https://github.com/tedsimonian/crypto-p-bots/commit/d97dfb37423c88e6c9e2dfe86611c8acf2f8be7a))
+
+Add decision_price and slippage fields to Trade dataclass with auto-computed slippage in
+  __post_init__. Update OrderManager buy_up, buy_down, sell_position, and sell_partial to persist
+  decision_price on every live trade, enabling post-analysis of execution quality (decision vs fill
+  price divergence).
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+
 ## v0.3.0 (2026-03-15)
 
 ### Features
