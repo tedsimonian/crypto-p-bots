@@ -280,9 +280,6 @@ class CommandExecutor:
 
         attr, typ, label = _SETTABLE_FLAGS[flag]
         try:
-            # Support "off" / "none" to disable optional float settings.
-            # Non-nullable settings (poll, trade_amount, etc.) reject None
-            # to prevent TypeError crashes in the bot loop.
             if raw_value.lower() in ("off", "none", "disable"):
                 if attr not in _NULLABLE_ATTRS:
                     self.console.warning(
@@ -290,6 +287,16 @@ class CommandExecutor:
                     )
                     return
                 value = None
+            elif typ is bool:
+                if raw_value.lower() in ("true", "on", "yes", "1"):
+                    value = True
+                elif raw_value.lower() in ("false", "off", "no", "0"):
+                    value = False
+                else:
+                    self.console.warning(
+                        f"Invalid value '{raw_value}' for {flag} (expected on/off)"
+                    )
+                    return
             else:
                 value = typ(raw_value)
         except (ValueError, TypeError):

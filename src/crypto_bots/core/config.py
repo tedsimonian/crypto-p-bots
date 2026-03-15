@@ -20,12 +20,6 @@ def _env_float(key: str, default: float) -> float:
     return float(os.getenv(key, str(default)))
 
 
-def _env_optional_float(key: str) -> Optional[float]:
-    """Read an optional float — returns ``None`` when the var is unset."""
-    val = os.getenv(key)
-    return float(val) if val is not None else None
-
-
 def _env_int(key: str, default: int) -> int:
     """Read an int from an environment variable, falling back to *default*."""
     return int(os.getenv(key, str(default)))

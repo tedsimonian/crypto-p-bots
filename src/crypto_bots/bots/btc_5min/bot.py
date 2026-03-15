@@ -1129,9 +1129,8 @@ class BTC5MinBot(BaseBot):
     def _effective_max_position(self) -> float:
         """Compute the dynamic max position per market.
 
-        Starts at ``settings.max_position_per_market`` and grows by
-        ``profit_reinvest_pct`` of net profits.  e.g. base $3, profits $2,
-        reinvest 70% → effective cap = $3 + $1.40 = $4.40.
+        Starts at max_position_per_market and grows by 70% of net
+        profits.  e.g. base $3, profits $2 → cap = $3 + $1.40 = $4.40.
         """
         base = self.settings.max_position_per_market
         pnl = 0.0
@@ -1671,24 +1670,16 @@ class BTC5MinBot(BaseBot):
     # ------------------------------------------------------------------
 
     def _check_take_profit(self, market: MarketInfo, live: Live) -> None:
-        """Multi-level take-profit with optional trailing.
+        """Take-profit with optional trailing.
 
-        Level system:
-          Level 1: sell take_profit_partial_pct% of position at take_profit_pct.
-          Level 2: sell remaining at take_profit_pct_final.
-          If take_profit_pct_final is None, level 1 sells 100%.
+        Sells when profit exceeds the 15% threshold (halved in last 150s).
+        When trailing_take_profit_pct is set, activates trailing mode
+        instead of selling immediately — tracks peak profit and sells
+        on pullback.
 
-        Trailing:
-          When trailing_take_profit_pct is set, the *final* level does NOT
-          sell immediately.  Instead, it activates trailing mode: the bot
-          tracks peak profit and sells when profit drops
-          trailing_take_profit_pct percentage points from the peak.
-
-        Safety overrides (bypass levels/trailing, sell 100% immediately):
-          - Token price >= take_profit_price_ceiling (asymmetric risk).
+        Safety overrides (sell 100% immediately):
+          - Token price >= 0.85 ceiling (asymmetric risk).
           - Signal reversal while profitable (>= half threshold).
-
-        In the last 150 seconds, profit thresholds are halved.
         """
         if not self.settings.take_profit:
             return
@@ -1947,9 +1938,7 @@ class BTC5MinBot(BaseBot):
                 continue
             pnl_pct = (current_price - pos.entry_price) / pos.entry_price
 
-            # Condition 1: losing more than hold_exit_loss_pct
             loss_exit = pnl_pct < -loss_threshold
-            # Condition 2: < time_threshold seconds remaining with ANY loss
             time_exit = seconds_remaining < time_threshold and pnl_pct < 0
 
             if not (loss_exit or time_exit):
