@@ -163,15 +163,17 @@ def load_all_env_settings() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _require_percentage(value: float | None, name: str) -> None:
+    if value is not None and not (0.0 < value <= 100.0):
+        raise ConfigError(f"{name} must be between 0 and 100 (got {value})")
+
+
+def _require_positive(value: float, name: str) -> None:
+    if value <= 0.0:
+        raise ConfigError(f"{name} must be greater than 0 (got {value})")
+
+
 def validate_settings(settings: Settings) -> None:
-    """Validate settings for consistency.
-
-    Args:
-        settings: Settings instance to validate.
-
-    Raises:
-        ConfigError: If validation fails.
-    """
     if not settings.paper_mode:
         if not settings.private_key:
             raise ConfigError(
@@ -182,43 +184,16 @@ def validate_settings(settings: Settings) -> None:
                 "FUNDER_ADDRESS environment variable is required when paper_mode is False"
             )
 
-    # Validate risk percentage
-    if settings.risk_pct is not None:
-        if not (0.0 < settings.risk_pct <= 100.0):
-            raise ConfigError(
-                f"risk must be between 0 and 100 (got {settings.risk_pct})"
-            )
+    _require_percentage(settings.risk_pct, "risk")
+    _require_positive(settings.trade_amount, "min-position")
+    _require_positive(settings.max_position_per_market, "max-position")
 
-    # Validate position sizing
-    if settings.trade_amount <= 0.0:
-        raise ConfigError(
-            f"min-position must be greater than 0 (got {settings.trade_amount})"
-        )
-    if settings.max_position_per_market <= 0.0:
-        raise ConfigError(
-            f"max-position must be greater than 0 (got {settings.max_position_per_market})"
-        )
     if settings.trade_amount > settings.max_position_per_market:
         raise ConfigError(
             f"min-position ({settings.trade_amount}) must be <= "
             f"max-position ({settings.max_position_per_market})"
         )
 
-    if settings.trailing_stop_loss_pct is not None:
-        if not (0.0 < settings.trailing_stop_loss_pct <= 100.0):
-            raise ConfigError(
-                f"trailing-sl must be between 0 and 100 (got {settings.trailing_stop_loss_pct})"
-            )
-
-    if settings.min_balance_pct is not None:
-        if not (0.0 < settings.min_balance_pct <= 100.0):
-            raise ConfigError(
-                f"min-balance must be between 0 and 100 (got {settings.min_balance_pct})"
-            )
-
-    if settings.trailing_take_profit_pct is not None:
-        if not (0.0 < settings.trailing_take_profit_pct <= 100.0):
-            raise ConfigError(
-                f"trailing-tp must be between 0 and 100 "
-                f"(got {settings.trailing_take_profit_pct})"
-            )
+    _require_percentage(settings.trailing_stop_loss_pct, "trailing-sl")
+    _require_percentage(settings.min_balance_pct, "min-balance")
+    _require_percentage(settings.trailing_take_profit_pct, "trailing-tp")

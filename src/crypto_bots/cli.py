@@ -127,10 +127,60 @@ def start(
         )
         raise typer.Exit(code=1)
 
-    # Load all non-CLI settings from environment variables.
-    kwargs = load_all_env_settings()
+    settings = _build_settings(
+        paper,
+        verbose,
+        risk,
+        min_position,
+        max_position,
+        min_balance,
+        take_profit,
+        trailing_tp,
+        stop_loss,
+        trailing_sl,
+    )
+    console = BotConsole(verbose=settings.verbose)
+    setup_logging(settings.verbose, console=console.console, bot_console=console)
 
-    # Apply the 10 CLI flags (override env values).
+    try:
+        validate_settings(settings)
+    except Exception as e:
+        console.error(f"Configuration error: {e}")
+        raise typer.Exit(code=1)
+
+    _print_banner(bot, settings, console)
+
+    if not settings.paper_mode:
+        console.warning(
+            "This will use REAL money. Press Enter to continue or Ctrl+C to cancel"
+        )
+        input()
+
+    try:
+        from crypto_bots.bots.btc_5min.bot import BTC5MinBot
+
+        bot_instance = BTC5MinBot(settings=settings, console=console)
+        bot_instance.start()
+    except KeyboardInterrupt:
+        console.warning("Shutting down gracefully...")
+    except Exception as exc:
+        console.error(f"Bot failed to start: {exc}")
+        raise typer.Exit(code=1)
+
+
+def _build_settings(
+    paper: bool,
+    verbose: bool,
+    risk: float,
+    min_position: float,
+    max_position: float,
+    min_balance: float,
+    take_profit: bool,
+    trailing_tp: float,
+    stop_loss: bool,
+    trailing_sl: float,
+) -> Settings:
+    kwargs = load_all_env_settings()
     kwargs["paper_mode"] = paper
     kwargs["verbose"] = verbose
     kwargs["risk_pct"] = risk
@@ -138,32 +188,21 @@ def start(
     kwargs["max_position_per_market"] = max_position
     kwargs["min_balance_pct"] = min_balance
 
-    # Take-profit toggle: when OFF, disable TP entirely.
     if take_profit:
         kwargs["trailing_take_profit_pct"] = trailing_tp
-        # take_profit_pct uses env/Settings default (15.0) — don't override
     else:
         kwargs["take_profit_pct"] = None
         kwargs["trailing_take_profit_pct"] = None
 
-    # Stop-loss toggle: when OFF, disable trailing SL entirely.
     if stop_loss:
         kwargs["trailing_stop_loss_pct"] = trailing_sl
     else:
         kwargs["trailing_stop_loss_pct"] = None
 
-    settings = Settings(**kwargs)
-    console = BotConsole(verbose=settings.verbose)
-    setup_logging(settings.verbose, console=console.console, bot_console=console)
+    return Settings(**kwargs)
 
-    # Validate settings
-    try:
-        validate_settings(settings)
-    except Exception as e:
-        console.error(f"Configuration error: {e}")
-        raise typer.Exit(code=1)
 
-    # Print banner
+def _print_banner(bot: str, settings: Settings, console: BotConsole) -> None:
     mode = "PAPER" if settings.paper_mode else "LIVE"
     tp_text = _take_profit_text(settings)
     sl_text = (
@@ -171,7 +210,6 @@ def start(
         if settings.trailing_stop_loss_pct
         else "OFF"
     )
-
     banner_text = (
         f"[bold cyan]Bot:[/bold cyan] {bot}\n"
         f"[bold cyan]Mode:[/bold cyan] {mode}\n"
@@ -184,26 +222,6 @@ def start(
     console.console.print(
         Panel(banner_text, title="[bold]Starting Bot[/bold]", expand=False)
     )
-
-    # Show warning for live mode
-    if not settings.paper_mode:
-        console.warning(
-            "This will use REAL money. Press Enter to continue or Ctrl+C to cancel"
-        )
-        input()
-
-    # Initialize and start the bot
-    try:
-        from crypto_bots.bots.btc_5min.bot import BTC5MinBot
-
-        bot_instance = BTC5MinBot(settings=settings, console=console)
-        bot_instance.start()
-    except KeyboardInterrupt:
-        # BaseBot already handles graceful shutdown; this is a final guard.
-        console.warning("Shutting down gracefully...")
-    except Exception as exc:
-        console.error(f"Bot failed to start: {exc}")
-        raise typer.Exit(code=1)
 
 
 def _take_profit_text(settings: Settings) -> str:
