@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 from py_clob_client.client import ClobClient
@@ -128,7 +129,14 @@ class PolymarketAuth:
 
         entries[key_hash] = base64.b64encode(encrypted).decode("utf-8")
         cache["entries"] = entries
-        self.cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=self.cache_path.parent, suffix=".tmp")
+        try:
+            with open(tmp_fd, "w", encoding="utf-8") as f:
+                json.dump(cache, f, indent=2)
+            Path(tmp_path).replace(self.cache_path)
+        except BaseException:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
 
     def _load_credentials(self) -> ApiCreds | None:
         if not self.cache_path.exists() or not self.private_key:
