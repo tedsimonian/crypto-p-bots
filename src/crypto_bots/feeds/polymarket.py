@@ -582,6 +582,21 @@ class PolymarketFeed:
                     self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
+            elif asset_id == self._token_id_no:
+                if best_bid > 0:
+                    self._best_bid_no = best_bid
+                if best_ask > 0:
+                    self._best_ask_no = best_ask
+                self._last_price_update = time.monotonic()
+                self._resubscribe_failures = 0
+                logger.info(
+                    "WS best_bid_ask NO: raw bid=%.4f ask=%.4f → stored bid=%.4f ask=%.4f → dn=%.4f",
+                    best_bid,
+                    best_ask,
+                    self._best_bid_no,
+                    self._best_ask_no,
+                    self._last_good_dn_price,
+                )
         # Fire callback outside the lock
         cb = self.on_price_update
         if cb is not None:
@@ -600,9 +615,17 @@ class PolymarketFeed:
         asks = data.get("asks", [])
         ts = data.get("timestamp", "")
 
-        # Extract best bid/ask from the full book
-        best_bid = safe_float(bids[0]["price"]) if bids else 0.0
-        best_ask = safe_float(asks[0]["price"]) if asks else 0.0
+        best_bid = (
+            max((safe_float(b["price"]) for b in bids), default=0.0) if bids else 0.0
+        )
+        best_ask = (
+            min(
+                (safe_float(a["price"]) for a in asks if safe_float(a["price"]) > 0),
+                default=0.0,
+            )
+            if asks
+            else 0.0
+        )
 
         with self._lock:
             if asset_id == self._token_id_yes:
@@ -622,6 +645,22 @@ class PolymarketFeed:
                     self._best_ask_no = best_ask
                 self._last_price_update = time.monotonic()
                 self._resubscribe_failures = 0
+            elif asset_id == self._token_id_no:
+                if best_bid > 0:
+                    self._best_bid_no = best_bid
+                if best_ask > 0:
+                    self._best_ask_no = best_ask
+                self._last_price_update = time.monotonic()
+                self._resubscribe_failures = 0
+                logger.info(
+                    "WS book NO: levels=%d/%d best bid=%.4f ask=%.4f → stored bid=%.4f ask=%.4f",
+                    len(bids),
+                    len(asks),
+                    best_bid,
+                    best_ask,
+                    self._best_bid_no,
+                    self._best_ask_no,
+                )
         # Fire callback outside the lock
         cb = self.on_price_update
         if cb is not None:

@@ -143,14 +143,21 @@ def snapshot_from_clob(raw_book: Any) -> OrderBookSnapshot:
 
 
 def snapshot_from_ws_book(raw: dict[str, Any]) -> OrderBookSnapshot:
-    bids = [
-        PriceLevel(price=float(b["price"]), size=float(b["size"]))
-        for b in raw.get("bids", [])
-    ]
-    asks = [
-        PriceLevel(price=float(a["price"]), size=float(a["size"]))
-        for a in raw.get("asks", [])
-    ]
+    bids = sorted(
+        [
+            PriceLevel(price=float(b["price"]), size=float(b["size"]))
+            for b in raw.get("bids", [])
+        ],
+        key=lambda lvl: lvl.price,
+        reverse=True,
+    )
+    asks = sorted(
+        [
+            PriceLevel(price=float(a["price"]), size=float(a["size"]))
+            for a in raw.get("asks", [])
+        ],
+        key=lambda lvl: lvl.price,
+    )
     spread, midpoint, imbalance = _spread_midpoint_imbalance(bids, asks)
 
     return OrderBookSnapshot(
