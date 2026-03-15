@@ -165,7 +165,10 @@ class TradeLogger:
                 btc_price       REAL,
                 rsi             REAL,
                 signal_score    REAL,
-                phase           TEXT
+                phase           TEXT,
+                signal_bucket   TEXT,
+                decision_price  REAL,
+                slippage_pct    REAL
             );
             """
         )
@@ -185,6 +188,11 @@ class TradeLogger:
                 ("realized_vol_60s", "REAL"),
                 ("realized_vol_300s", "REAL"),
                 ("vol_regime", "TEXT"),
+            ],
+            "trades": [
+                ("signal_bucket", "TEXT"),
+                ("decision_price", "REAL"),
+                ("slippage_pct", "REAL"),
             ],
         }
         for suffix, columns in _expected.items():
@@ -466,16 +474,22 @@ class TradeLogger:
         rsi: Optional[float] = None,
         signal_score: Optional[float] = None,
         phase: Optional[str] = None,
+        decision_price: Optional[float] = None,
     ) -> None:
         """Log a buy or sell trade."""
+        signal_bucket = self._signal_bucket(signal_score)
+        slippage_pct: Optional[float] = None
+        if decision_price and decision_price > 0 and price > 0:
+            slippage_pct = abs(price - decision_price) / decision_price
+
         with self._lock:
             query = (
                 "INSERT INTO "
                 + self._t("trades")
                 + " (market_id, tick_id, timestamp, action, direction, "
                 "shares, price, cost, pnl, balance_after, exit_reason, entry_price, "
-                "btc_price, rsi, signal_score, phase) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "btc_price, rsi, signal_score, phase, signal_bucket, decision_price, slippage_pct) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             )
             self._conn.execute(
                 query,
@@ -496,6 +510,9 @@ class TradeLogger:
                     rsi,
                     signal_score,
                     phase,
+                    signal_bucket,
+                    decision_price,
+                    slippage_pct,
                 ),
             )
             self._conn.commit()
@@ -579,6 +596,70 @@ class TradeLogger:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _signal_bucket(signal_score: Optional[float]) -> str:
+        if signal_score is None:
+            return "unknown"
+        score = abs(signal_score)
+        if score >= 0.30:
+            return "strong"
+        if score >= 0.15:
+            return "moderate"
+        if score >= 0.05:
+            return "weak"
+        return "neutral"
+
+    def query_win_rate_by_signal_bucket(self) -> list[dict]:
+        with self._lock:
+            query = (
+                "SELECT signal_bucket, COUNT(*) as cnt, "
+                "SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins, "
+                "SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses, "
+                "ROUND(AVG(pnl), 4) as avg_pnl, "
+                "ROUND(SUM(pnl), 4) as total_pnl "
+                "FROM " + self._t("trades") + " "
+                "WHERE action='SELL' AND signal_bucket IS NOT NULL "
+                "GROUP BY signal_bucket ORDER BY total_pnl DESC"
+            )
+            rows = self._conn.execute(query).fetchall()
+        return [
+            {
+                "bucket": r[0],
+                "count": r[1],
+                "wins": r[2],
+                "losses": r[3],
+                "avg_pnl": r[4],
+                "total_pnl": r[5],
+            }
+            for r in rows
+        ]
+
+    def query_session_comparison(self) -> list[dict]:
+        with self._lock:
+            query = (
+                "SELECT s.id, s.paper_mode, s.starting_balance, s.ending_balance, "
+                "s.total_pnl, s.total_trades, s.win_rate, "
+                "s.started_at, s.ended_at "
+                "FROM " + self._t("sessions") + " s "
+                "WHERE s.ended_at IS NOT NULL "
+                "ORDER BY s.id DESC LIMIT 20"
+            )
+            rows = self._conn.execute(query).fetchall()
+        return [
+            {
+                "session_id": r[0],
+                "paper_mode": bool(r[1]),
+                "starting_balance": r[2],
+                "ending_balance": r[3],
+                "total_pnl": r[4],
+                "total_trades": r[5],
+                "win_rate": r[6],
+                "started_at": r[7],
+                "ended_at": r[8],
+            }
+            for r in rows
+        ]
 
     @staticmethod
     def _find_signal(signals: list, name: str) -> float:
