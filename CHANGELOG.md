@@ -1,6 +1,69 @@
 # CHANGELOG
 
 
+## v0.3.0 (2026-03-15)
+
+### Features
+
+- **skills**: Add desloppify and python-semantic-release skills
+  ([`9b52439`](https://github.com/tedsimonian/crypto-p-bots/commit/9b524394be5393c864e4a36629c7297d5c6ee245))
+
+- Introduced the desloppify skill for codebase health scanning and technical debt tracking,
+  supporting 29 languages. - Added the python-semantic-release skill for automated versioning and
+  release management in Python projects, including configuration and command references.
+
+### Refactoring
+
+- **bot**: Integrate additional data feeds into BTC5MinBot and dashboard
+  ([`cca6847`](https://github.com/tedsimonian/crypto-p-bots/commit/cca68474b0966a80e1c559d6cd1978ae87ea75d2))
+
+- Added polymarket_feed and crypto_feed to BTC5MinBot's state for enhanced data tracking. - Updated
+  _live_btc_data and _live_token_prices methods in DynamicStatusLine to utilize new feeds for
+  improved price accuracy. - Adjusted DynamicPositionsTable to conditionally retrieve live prices
+  from the polymarket_feed, ensuring fallback to existing data when necessary.
+
+- **bot**: Optimize dashboard refresh rate and signal handling
+  ([`0d7b9fe`](https://github.com/tedsimonian/crypto-p-bots/commit/0d7b9fed1bbdccd87eaf326f462d93b69784d93a))
+
+- Reduced dashboard refresh rate from 4fps to 2fps for improved performance. - Updated periodic task
+  handling to allow for more frequent dashboard updates. - Simplified signal retrieval by removing
+  unnecessary dependencies on live feed data. - Enhanced PolymarketFeed to maintain last known good
+  prices, improving reliability during transient gaps.
+
+- **bot**: Simplify take-profit logic and improve command handling
+  ([`76f90e8`](https://github.com/tedsimonian/crypto-p-bots/commit/76f90e864f216d01cf31260586158a23dd5f2f64))
+
+- Streamlined the take-profit logic in BTC5MinBot by removing unnecessary complexity and clarifying
+  the conditions for selling. - Enhanced the CommandExecutor to support boolean flag parsing for
+  settings, improving user experience and error handling. - Removed deprecated optional float
+  reading function from config.
+
+- **bot**: Update take-profit and stop-loss settings
+  ([`2811868`](https://github.com/tedsimonian/crypto-p-bots/commit/28118686044a96e5ed78047cc23fd92131a7d03d))
+
+- Refactored the handling of take-profit and stop-loss settings in the BTC5MinBot. - Replaced
+  individual percentage settings with boolean flags for take-profit and stop-loss. - Updated the
+  dashboard and command executor to reflect the new settings structure. - Incremented the version of
+  the crypto-p-bots package to 0.2.1.
+
+- **bot, dashboard, feeds**: Enhance BTC5MinBot and dashboard with improved price source handling
+  ([`ff32162`](https://github.com/tedsimonian/crypto-p-bots/commit/ff3216285b5216c90e7844bf668c80488857ec42))
+
+- Introduced `beat_price_source` to BTC5MinBot for tracking the origin of the entry price (market or
+  estimate). - Updated dashboard to display beat price with appropriate styling based on its source.
+  - Refactored `CryptoPriceFeed` to subscribe to the Chainlink topic for real-time BTC/USD price
+  updates, ensuring alignment with Polymarket's resolution prices. - Enhanced market discovery logic
+  to extract reference prices from event metadata when necessary, improving price accuracy.
+
+- **orderbook, polymarket**: Enhance orderbook processing and logging
+  ([`40b0f67`](https://github.com/tedsimonian/crypto-p-bots/commit/40b0f67c232aca05a42759aeb958f56203775994))
+
+- Improved the snapshot_from_ws_book function to sort bids and asks by price, ensuring accurate
+  orderbook representation. - Enhanced PolymarketFeed to maintain and log best bid/ask prices for
+  both token IDs, improving transparency and debugging capabilities. - Updated best bid/ask
+  extraction logic to use max/min functions for better performance and reliability.
+
+
 ## v0.2.1 (2026-03-15)
 
 ### Bug Fixes
