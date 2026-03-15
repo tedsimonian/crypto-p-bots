@@ -55,3 +55,6 @@ htmlcov/
 
 # Runtime databases
 trade_logs/
+
+# Desloppify
+.desloppify/

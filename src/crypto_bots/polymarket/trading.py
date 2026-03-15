@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import importlib
+import logging
+import random
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -11,18 +13,50 @@ if TYPE_CHECKING:
 
 from crypto_bots.core.console import BotConsole
 from crypto_bots.core.exceptions import TradingError
-from crypto_bots.core.models import BalanceInfo, MarketInfo, OrderResponse, Position, Trade
-from crypto_bots.core.rate_limiter import ORDER_LIMITER, RateLimiter
+from crypto_bots.core.models import (
+    BalanceInfo,
+    MarketInfo,
+    OrderResponse,
+    Position,
+    Trade,
+)
+from crypto_bots.core.rate_limiter import (
+    ORDER_LIMITER,
+    DualWindowRateLimiter,
+    RateLimiter,
+)
 from crypto_bots.core.utils import safe_float
 
+logger = logging.getLogger(__name__)
 
 BUY = "BUY"
 SELL = "SELL"
 
+_MAX_RETRY_ATTEMPTS = 5
+_BASE_BACKOFF_S = 1.0
+_MAX_BACKOFF_S = 30.0
+_JITTER_FACTOR = 0.2
 
-# Positions smaller than this are unsellable dust remainders from rounding.
-# Polymarket rejects orders for amounts this small ("invalid amounts").
+_RETRYABLE_STATUS_CODES = {425, 429, 500, 502, 503, 504}
+_NON_RETRYABLE_STATUS_CODES = {400, 401, 403, 404}
+_NON_RETRYABLE_ERROR_FRAGMENTS = frozenset(
+    {
+        "FOK_ORDER_NOT_FILLED",
+        "INVALID_ORDER_MIN_TICK_SIZE",
+        "INVALID_ORDER_DUPLICATED",
+        "INVALID_POST_ONLY_ORDER",
+        "not enough balance",
+    }
+)
+
 _MIN_POSITION_SIZE = 0.01
+
+
+def _backoff_with_jitter(attempt: int) -> float:
+    delay = min(_BASE_BACKOFF_S * (2 ** (attempt - 1)), _MAX_BACKOFF_S)
+    jitter = delay * _JITTER_FACTOR * (2 * random.random() - 1)
+    return max(0.1, delay + jitter)
+
 
 def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
     client_module = importlib.import_module("py_clob_client.client")
@@ -53,6 +87,7 @@ def _load_py_clob_symbols() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any
     PolyApiException,
 ) = _load_py_clob_symbols()
 
+
 def _tick_size_decimals(tick_size: float) -> int:
     """Return the number of decimal places for a given tick size."""
     s = f"{tick_size:.10f}".rstrip("0")
@@ -63,7 +98,10 @@ def _tick_size_decimals(tick_size: float) -> int:
 
 class OrderManager:
     def __init__(
-        self, client: Any, console: BotConsole, rate_limiter: RateLimiter,
+        self,
+        client: Any,
+        console: BotConsole,
+        rate_limiter: RateLimiter | DualWindowRateLimiter,
         trade_logger: TradeLogger | None = None,
     ) -> None:
         self.client = client
@@ -72,7 +110,9 @@ class OrderManager:
         self._trades: list[Trade] = []
         self._trade_logger = trade_logger
 
-    def buy_up(self, market: MarketInfo, amount: float, *, decision_price: float | None = None) -> OrderResponse:
+    def buy_up(
+        self, market: MarketInfo, amount: float, *, decision_price: float | None = None
+    ) -> OrderResponse:
         if amount <= 0:
             raise TradingError("Buy amount must be greater than zero.")
 
@@ -88,24 +128,28 @@ class OrderManager:
             decision_price=decision_price,
         )
         size_est = amount / price if price > 0 else 0
-        self._trades.append(Trade(
-            order_id=response.order_id,
-            market_slug=market.slug,
-            side=BUY,
-            direction="UP",
-            size=size_est,
-            price=price,
-            total_cost=amount,
-            fee=0.0,
-            timestamp=datetime.now(tz=timezone.utc),
-            is_paper=False,
-        ))
+        self._trades.append(
+            Trade(
+                order_id=response.order_id,
+                market_slug=market.slug,
+                side=BUY,
+                direction="UP",
+                size=size_est,
+                price=price,
+                total_cost=amount,
+                fee=0.0,
+                timestamp=datetime.now(tz=timezone.utc),
+                is_paper=False,
+            )
+        )
         self.console.trade_buy(
             f"Bought ~{size_est:.2f} YES shares betting Bitcoin goes UP at ${price:.4f} each."
         )
         return response
 
-    def buy_down(self, market: MarketInfo, amount: float, *, decision_price: float | None = None) -> OrderResponse:
+    def buy_down(
+        self, market: MarketInfo, amount: float, *, decision_price: float | None = None
+    ) -> OrderResponse:
         if amount <= 0:
             raise TradingError("Buy amount must be greater than zero.")
 
@@ -121,18 +165,20 @@ class OrderManager:
             decision_price=decision_price,
         )
         size_est = amount / price if price > 0 else 0
-        self._trades.append(Trade(
-            order_id=response.order_id,
-            market_slug=market.slug,
-            side=BUY,
-            direction="DOWN",
-            size=size_est,
-            price=price,
-            total_cost=amount,
-            fee=0.0,
-            timestamp=datetime.now(tz=timezone.utc),
-            is_paper=False,
-        ))
+        self._trades.append(
+            Trade(
+                order_id=response.order_id,
+                market_slug=market.slug,
+                side=BUY,
+                direction="DOWN",
+                size=size_est,
+                price=price,
+                total_cost=amount,
+                fee=0.0,
+                timestamp=datetime.now(tz=timezone.utc),
+                is_paper=False,
+            )
+        )
         self.console.trade_buy(
             f"Bought ~{size_est:.2f} NO shares betting Bitcoin goes DOWN at ${price:.4f} each."
         )
@@ -167,21 +213,23 @@ class OrderManager:
             price=price,
             amount=position.size,
             market=market_info,
+            order_type=OrderType.FAK,
         )
-        # Record the sell trade so it appears in trade history.
         cost_basis = position.size * position.entry_price
-        self._trades.append(Trade(
-            order_id=response.order_id,
-            market_slug=position.market_slug,
-            side=SELL,
-            direction=position.direction or "UNKNOWN",
-            size=position.size,
-            price=price,
-            total_cost=cost_basis,
-            fee=0.0,
-            timestamp=datetime.now(tz=timezone.utc),
-            is_paper=False,
-        ))
+        self._trades.append(
+            Trade(
+                order_id=response.order_id,
+                market_slug=position.market_slug,
+                side=SELL,
+                direction=position.direction or "UNKNOWN",
+                size=position.size,
+                price=price,
+                total_cost=cost_basis,
+                fee=0.0,
+                timestamp=datetime.now(tz=timezone.utc),
+                is_paper=False,
+            )
+        )
         self.console.trade_sell(
             f"Sold {position.size:.4f} shares from {position.market_slug} at ${price:.4f} each."
         )
@@ -224,20 +272,23 @@ class OrderManager:
             price=price,
             amount=shares_to_sell,
             market=market_info,
+            order_type=OrderType.FAK,
         )
         cost_basis = shares_to_sell * position.entry_price
-        self._trades.append(Trade(
-            order_id=response.order_id,
-            market_slug=position.market_slug,
-            side=SELL,
-            direction=position.direction or "UNKNOWN",
-            size=shares_to_sell,
-            price=price,
-            total_cost=cost_basis,
-            fee=0.0,
-            timestamp=datetime.now(tz=timezone.utc),
-            is_paper=False,
-        ))
+        self._trades.append(
+            Trade(
+                order_id=response.order_id,
+                market_slug=position.market_slug,
+                side=SELL,
+                direction=position.direction or "UNKNOWN",
+                size=shares_to_sell,
+                price=price,
+                total_cost=cost_basis,
+                fee=0.0,
+                timestamp=datetime.now(tz=timezone.utc),
+                is_paper=False,
+            )
+        )
         self.console.trade_sell(
             f"Sold {shares_to_sell:.4f}/{position.size:.4f} shares from "
             f"{position.market_slug} at ${price:.4f} each."
@@ -344,7 +395,8 @@ class OrderManager:
     def _avg_entry_price(self, market_slug: str, direction: str) -> float | None:
         """Compute weighted average entry price from recorded buy trades."""
         buys = [
-            t for t in self._trades
+            t
+            for t in self._trades
             if t.market_slug == market_slug
             and t.direction == direction
             and t.side == BUY
@@ -397,17 +449,10 @@ class OrderManager:
         amount: float,
         market: MarketInfo,
         decision_price: float | None = None,
+        order_type: Any | None = None,
     ) -> OrderResponse:
-        """Place a FOK (Fill-Or-Kill) market order.
-
-        Uses create_market_order as recommended by Polymarket docs for
-        FOK/FAK orders.  For BUY, *amount* is USDC to spend.  For SELL,
-        *amount* is the number of shares to sell.
-        """
         self._wait_for_rate_limit()
 
-        # Round to Polymarket's decimal precision limits.
-        # BUY: maker (USDC) max 2 decimals, taker (shares) max 4 decimals.
         tick_decimals = _tick_size_decimals(market.tick_size)
         rounded_price = round(price, tick_decimals)
         rounded_amount = round(amount, 2) if side == BUY else round(amount, 4)
@@ -415,11 +460,12 @@ class OrderManager:
         if rounded_amount <= 0:
             raise TradingError("Order amount too small after rounding.")
 
+        effective_order_type = order_type if order_type is not None else OrderType.FOK
         market_order_args = MarketOrderArgs(
             token_id=token_id,
             amount=rounded_amount,
             side=side,
-            order_type=OrderType.FOK,
+            order_type=effective_order_type,
             price=rounded_price,
         )
         signed_order = self.client.create_market_order(
@@ -430,80 +476,137 @@ class OrderManager:
             ),
         )
 
-        attempt = 1
-        start_time = time.monotonic()
-        try:
-            raw_response = self.client.post_order(signed_order, OrderType.FOK)
-            latency_ms = int((time.monotonic() - start_time) * 1000)
-            result = self._to_order_response(raw_response)
-            self._log_execution(
-                decision_price=decision_price,
-                fill_price=rounded_price,
-                latency_ms=latency_ms,
-                status=result.status or "FILLED",
-                attempt_number=attempt,
-                error_message=result.error_msg,
-            )
-            return result
-        except PolyApiException as exc:
-            latency_ms = int((time.monotonic() - start_time) * 1000)
-            if exc.status_code is None:
-                self._log_execution(
-                    decision_price=decision_price,
-                    fill_price=0.0,
-                    latency_ms=latency_ms,
-                    status="TIMEOUT",
-                    attempt_number=attempt,
-                    error_message=str(exc),
+        last_exc: Exception | None = None
+        for attempt in range(1, _MAX_RETRY_ATTEMPTS + 1):
+            self._wait_for_rate_limit()
+            start_time = time.monotonic()
+            try:
+                raw_response = self.client.post_order(
+                    signed_order, effective_order_type
                 )
-                size_est = rounded_amount / rounded_price if side == BUY else rounded_amount
-                duplicate = self._find_matching_open_order(token_id, side, size_est, rounded_price)
-                if duplicate is not None:
-                    return self._to_order_response(
-                        duplicate,
-                        fallback_status="PENDING",
-                        fallback_error="The exchange accepted your order before the timeout.",
+                latency_ms = int((time.monotonic() - start_time) * 1000)
+
+                error_msg = ""
+                if isinstance(raw_response, dict):
+                    error_msg = (
+                        raw_response.get("errorMsg", "")
+                        or raw_response.get("error_msg", "")
+                        or ""
                     )
 
-                attempt = 2
-                start_time = time.monotonic()
-                try:
-                    retry_response = self.client.post_order(signed_order, OrderType.FOK)
-                    latency_ms = int((time.monotonic() - start_time) * 1000)
-                    result = self._to_order_response(retry_response)
-                    self._log_execution(
-                        decision_price=decision_price,
-                        fill_price=rounded_price,
-                        latency_ms=latency_ms,
-                        status=result.status or "FILLED",
-                        attempt_number=attempt,
-                        error_message=result.error_msg,
-                    )
-                    return result
-                except PolyApiException as retry_exc:
-                    latency_ms = int((time.monotonic() - start_time) * 1000)
+                if error_msg and self._is_non_retryable_error_msg(error_msg):
                     self._log_execution(
                         decision_price=decision_price,
                         fill_price=0.0,
                         latency_ms=latency_ms,
-                        status="FAILED",
+                        status="REJECTED",
                         attempt_number=attempt,
-                        error_message=str(retry_exc),
+                        error_message=error_msg,
                     )
-                    raise self._translate_api_error(
-                        retry_exc,
-                        "place your order after a temporary network timeout",
-                    ) from retry_exc
+                    raise TradingError(f"Order rejected: {error_msg}")
 
-            self._log_execution(
-                decision_price=decision_price,
-                fill_price=0.0,
-                latency_ms=latency_ms,
-                status="REJECTED",
-                attempt_number=attempt,
-                error_message=str(exc),
-            )
-            raise self._translate_api_error(exc, "place your order") from exc
+                result = self._to_order_response(raw_response)
+                self._log_execution(
+                    decision_price=decision_price,
+                    fill_price=rounded_price,
+                    latency_ms=latency_ms,
+                    status=result.status or "FILLED",
+                    attempt_number=attempt,
+                    error_message=result.error_msg,
+                )
+                return result
+
+            except PolyApiException as exc:
+                latency_ms = int((time.monotonic() - start_time) * 1000)
+                last_exc = exc
+                status_code = getattr(exc, "status_code", None)
+                error_msg_str = str(getattr(exc, "error_msg", "")) or str(exc)
+
+                if status_code is None:
+                    self._log_execution(
+                        decision_price=decision_price,
+                        fill_price=0.0,
+                        latency_ms=latency_ms,
+                        status="TIMEOUT",
+                        attempt_number=attempt,
+                        error_message=error_msg_str,
+                    )
+                    size_est = (
+                        rounded_amount / rounded_price
+                        if side == BUY
+                        else rounded_amount
+                    )
+                    duplicate = self._find_matching_open_order(
+                        token_id, side, size_est, rounded_price
+                    )
+                    if duplicate is not None:
+                        return self._to_order_response(
+                            duplicate,
+                            fallback_status="PENDING",
+                            fallback_error="The exchange accepted your order before the timeout.",
+                        )
+
+                elif status_code in _NON_RETRYABLE_STATUS_CODES:
+                    self._log_execution(
+                        decision_price=decision_price,
+                        fill_price=0.0,
+                        latency_ms=latency_ms,
+                        status="REJECTED",
+                        attempt_number=attempt,
+                        error_message=error_msg_str,
+                    )
+                    raise self._translate_api_error(exc, "place your order") from exc
+
+                elif self._is_non_retryable_error_msg(error_msg_str):
+                    self._log_execution(
+                        decision_price=decision_price,
+                        fill_price=0.0,
+                        latency_ms=latency_ms,
+                        status="REJECTED",
+                        attempt_number=attempt,
+                        error_message=error_msg_str,
+                    )
+                    raise self._translate_api_error(exc, "place your order") from exc
+
+                else:
+                    self._log_execution(
+                        decision_price=decision_price,
+                        fill_price=0.0,
+                        latency_ms=latency_ms,
+                        status=f"RETRY_{status_code or 'UNKNOWN'}",
+                        attempt_number=attempt,
+                        error_message=error_msg_str,
+                    )
+
+                if attempt < _MAX_RETRY_ATTEMPTS:
+                    delay = _backoff_with_jitter(attempt)
+                    logger.warning(
+                        "Order attempt %d/%d failed (status=%s), retrying in %.1fs",
+                        attempt,
+                        _MAX_RETRY_ATTEMPTS,
+                        status_code,
+                        delay,
+                    )
+                    time.sleep(delay)
+
+        self._log_execution(
+            decision_price=decision_price,
+            fill_price=0.0,
+            latency_ms=0,
+            status="FAILED",
+            attempt_number=_MAX_RETRY_ATTEMPTS,
+            error_message=f"Exhausted {_MAX_RETRY_ATTEMPTS} attempts",
+        )
+        if last_exc is not None:
+            raise self._translate_api_error(
+                last_exc, "place your order after multiple retries"
+            ) from last_exc
+        raise TradingError(f"Order failed after {_MAX_RETRY_ATTEMPTS} attempts")
+
+    @staticmethod
+    def _is_non_retryable_error_msg(msg: str) -> bool:
+        msg_upper = msg.upper()
+        return any(frag in msg_upper for frag in _NON_RETRYABLE_ERROR_FRAGMENTS)
 
     def _log_execution(
         self,
@@ -615,7 +718,6 @@ class OrderManager:
         if detail_text:
             return TradingError(f"I could not {action}: {detail_text}")
         return TradingError(f"I could not {action}. Please try again in a few seconds.")
-
 
 
 class HeartbeatManager:
