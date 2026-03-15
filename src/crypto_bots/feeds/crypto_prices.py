@@ -50,7 +50,9 @@ class CryptoPriceFeed:
         feed.stop()
     """
 
-    def __init__(self, symbol: str = "btcusdt", *, trade_logger: TradeLogger | None = None) -> None:
+    def __init__(
+        self, symbol: str = "btcusdt", *, trade_logger: TradeLogger | None = None
+    ) -> None:
         self.symbol = symbol.lower()
         self._lock = threading.Lock()
         self._ws: websocket.WebSocketApp | None = None
@@ -80,6 +82,9 @@ class CryptoPriceFeed:
         self._log_every_n: int = 5
         self._log_counter: int = 0
 
+        self._callback_errors: int = 0
+        self._ws_errors: int = 0
+
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
@@ -106,7 +111,7 @@ class CryptoPriceFeed:
             try:
                 self._ws.close()
             except Exception:
-                pass
+                logger.debug("WebSocket close failed during shutdown", exc_info=True)
             self._ws = None
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -183,15 +188,22 @@ class CryptoPriceFeed:
                         ping_timeout=None,
                     )
             except Exception as exc:
-                logger.warning("CryptoPriceFeed WS error: %s", exc)
+                self._ws_errors += 1
+                logger.warning(
+                    "CryptoPriceFeed WS error (total: %d): %s",
+                    self._ws_errors,
+                    exc,
+                )
             if self._stop_event.is_set():
                 break
             if self._rate_limited:
                 backoff = 60
                 self._rate_limited = False
-                logger.warning("CryptoPriceFeed rate-limited (429), backing off %ds", backoff)
+                logger.warning(
+                    "CryptoPriceFeed rate-limited (429), backing off %ds", backoff
+                )
             else:
-                backoff = min(30, 3 * (2 ** self._reconnect_count))
+                backoff = min(30, 3 * (2**self._reconnect_count))
             self._reconnect_count += 1
             logger.info("CryptoPriceFeed reconnecting in %ds\u2026", backoff)
             time.sleep(backoff)
@@ -222,7 +234,10 @@ class CryptoPriceFeed:
             ws.send(sub_msg)
             logger.info("Subscribed to %s price feed", self.symbol)
         except Exception as exc:
-            logger.warning("Failed to subscribe: %s", exc)
+            self._ws_errors += 1
+            logger.warning(
+                "Failed to subscribe (total WS errors: %d): %s", self._ws_errors, exc
+            )
         # Start heartbeat
         self._ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
         self._ping_thread.start()
@@ -256,7 +271,11 @@ class CryptoPriceFeed:
                         try:
                             cb(value)
                         except Exception:
-                            logger.exception("Error in on_price_update callback")
+                            self._callback_errors += 1
+                            logger.exception(
+                                "Error in on_price_update callback (total: %d)",
+                                self._callback_errors,
+                            )
                     # Throttled BTC tick logging (every 5th update)
                     self._log_counter += 1
                     if self._log_counter >= self._log_every_n:
@@ -269,7 +288,11 @@ class CryptoPriceFeed:
                                     price=value,
                                 )
                             except Exception:
-                                logger.exception("Failed to log BTC tick")
+                                self._callback_errors += 1
+                                logger.exception(
+                                    "Failed to log BTC tick (total callback errors: %d)",
+                                    self._callback_errors,
+                                )
 
     def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
@@ -291,8 +314,8 @@ class CryptoPriceFeed:
                 try:
                     self._ws.send("PING")
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Ping failed (expected during reconnection)", exc_info=True
+                    )
             if self._stop_event.wait(_PING_INTERVAL):
                 break
-
-

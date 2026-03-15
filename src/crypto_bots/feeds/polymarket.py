@@ -95,6 +95,9 @@ class PolymarketFeed:
         # Optional trade logger for persisting orderbook snapshots
         self.trade_logger = trade_logger
 
+        self._callback_errors: int = 0
+        self._ws_errors: int = 0
+
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
@@ -138,7 +141,8 @@ class PolymarketFeed:
             logger.warning(
                 "Polymarket WS not connected during subscribe for %s / %s — "
                 "subscription is pending and will be sent when connection is available",
-                token_id_yes[:16], token_id_no[:16],
+                token_id_yes[:16],
+                token_id_no[:16],
             )
 
     def unsubscribe(self, asset_ids: list[str]) -> None:
@@ -193,20 +197,14 @@ class PolymarketFeed:
 
         # Case 1: Subscribe was pending because WS wasn't connected
         if self._subscribe_pending and ws_up:
-            logger.info(
-                "Polymarket WS now connected — sending pending subscription"
-            )
+            logger.info("Polymarket WS now connected — sending pending subscription")
             self._send_subscribe([yes_id, no_id])
             self._subscribe_pending = False
             self._subscribe_sent_at = time.monotonic()
             return False
 
         # Case 2: Subscribe was sent but no data arrived within 10 seconds
-        if (
-            not self._subscribe_pending
-            and self._subscribe_sent_at > 0
-            and ws_up
-        ):
+        if not self._subscribe_pending and self._subscribe_sent_at > 0 and ws_up:
             elapsed = time.monotonic() - self._subscribe_sent_at
             age = self.price_data_age()
             if elapsed > 10.0 and age > 10.0:
@@ -245,12 +243,13 @@ class PolymarketFeed:
             try:
                 self._ws.close()
             except Exception:
-                pass
+                logger.debug("WS close failed during forced reconnect", exc_info=True)
 
     def get_subscribed_tokens(self) -> tuple[str, str]:
         """Return the currently subscribed (token_id_yes, token_id_no)."""
         with self._lock:
             return self._token_id_yes, self._token_id_no
+
     def start(self) -> None:
         """Open the WebSocket connection in a background thread."""
         if self._thread is not None and self._thread.is_alive():
@@ -273,7 +272,7 @@ class PolymarketFeed:
             try:
                 self._ws.close()
             except Exception:
-                pass
+                logger.debug("WS close failed during shutdown", exc_info=True)
             self._ws = None
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -364,15 +363,20 @@ class PolymarketFeed:
                         ping_timeout=None,
                     )
             except Exception as exc:
-                logger.warning("Polymarket WS error: %s", exc)
+                self._ws_errors += 1
+                logger.warning(
+                    "Polymarket WS error (total: %d): %s", self._ws_errors, exc
+                )
             if self._stop_event.is_set():
                 break
             if self._rate_limited:
                 backoff = 60
                 self._rate_limited = False
-                logger.warning("Polymarket WS rate-limited (429), backing off %ds", backoff)
+                logger.warning(
+                    "Polymarket WS rate-limited (429), backing off %ds", backoff
+                )
             else:
-                backoff = min(30, 3 * (2 ** self._reconnect_count))
+                backoff = min(30, 3 * (2**self._reconnect_count))
             self._reconnect_count += 1
             logger.info("Polymarket WS reconnecting in %ds\u2026", backoff)
             time.sleep(backoff)
@@ -434,7 +438,8 @@ class PolymarketFeed:
             # Only log at debug level to avoid flooding.
             logger.debug(
                 "WS global event %s (msgs=%d)",
-                event_type, self._msg_count,
+                event_type,
+                self._msg_count,
             )
         else:
             # Log truly unhandled event types when we have no price data yet
@@ -442,8 +447,11 @@ class PolymarketFeed:
             if self._last_price_update <= 0:
                 logger.warning(
                     "WS unhandled event_type=%r asset=%s (msgs=%d)",
-                    event_type, asset_id[:16], self._msg_count,
+                    event_type,
+                    asset_id[:16],
+                    self._msg_count,
                 )
+
     def _on_error(self, ws: websocket.WebSocketApp, error: Exception) -> None:
         if "429" in str(error):
             self._rate_limited = True
@@ -464,7 +472,9 @@ class PolymarketFeed:
                 try:
                     self._ws.send("PING")
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Ping failed (expected during reconnection)", exc_info=True
+                    )
             if self._stop_event.wait(_PING_INTERVAL):
                 break
 
@@ -482,24 +492,33 @@ class PolymarketFeed:
         """
         if not self._initial_subscribe_sent:
             # Initial subscription on fresh connection
-            msg = json.dumps({
-                "assets_ids": asset_ids,
-                "type": "market",
-                "custom_feature_enabled": True,
-            })
+            msg = json.dumps(
+                {
+                    "assets_ids": asset_ids,
+                    "type": "market",
+                    "custom_feature_enabled": True,
+                }
+            )
             self._initial_subscribe_sent = True
         else:
             # Dynamic subscription update on existing connection
-            msg = json.dumps({
-                "operation": "subscribe",
-                "assets_ids": asset_ids,
-            })
+            msg = json.dumps(
+                {
+                    "operation": "subscribe",
+                    "assets_ids": asset_ids,
+                }
+            )
         try:
             if self._ws is not None:
                 self._ws.send(msg)
                 logger.info("Subscribed to assets: %s", asset_ids[:2])
         except Exception as exc:
-            logger.warning("Failed to send subscribe: %s", exc)
+            self._ws_errors += 1
+            logger.warning(
+                "Failed to send subscribe (total WS errors: %d): %s",
+                self._ws_errors,
+                exc,
+            )
 
     def _send_unsubscribe(self, asset_ids: list[str]) -> None:
         """Send an unsubscribe message for the given asset IDs.
@@ -509,16 +528,23 @@ class PolymarketFeed:
         """
         if not asset_ids:
             return
-        msg = json.dumps({
-            "operation": "unsubscribe",
-            "assets_ids": asset_ids,
-        })
+        msg = json.dumps(
+            {
+                "operation": "unsubscribe",
+                "assets_ids": asset_ids,
+            }
+        )
         try:
             if self._ws is not None:
                 self._ws.send(msg)
                 logger.info("Unsubscribed from assets: %s", [a[:16] for a in asset_ids])
         except Exception as exc:
-            logger.warning("Failed to send unsubscribe: %s", exc)
+            self._ws_errors += 1
+            logger.warning(
+                "Failed to send unsubscribe (total WS errors: %d): %s",
+                self._ws_errors,
+                exc,
+            )
 
     # ------------------------------------------------------------------ #
     # Message handlers
@@ -545,7 +571,11 @@ class PolymarketFeed:
             try:
                 cb("best_bid_ask", data)
             except Exception:
-                logger.exception("Error in on_price_update callback")
+                self._callback_errors += 1
+                logger.exception(
+                    "Error in on_price_update callback [best_bid_ask] (total: %d)",
+                    self._callback_errors,
+                )
 
     def _handle_book(self, data: dict[str, Any]) -> None:
         asset_id = data.get("asset_id", "")
@@ -581,7 +611,11 @@ class PolymarketFeed:
             try:
                 cb("book", data)
             except Exception:
-                logger.exception("Error in on_price_update callback")
+                self._callback_errors += 1
+                logger.exception(
+                    "Error in on_price_update callback [book] (total: %d)",
+                    self._callback_errors,
+                )
 
         # Log full orderbook snapshot to SQLite (fire-and-forget)
         if self.trade_logger:
@@ -593,13 +627,21 @@ class PolymarketFeed:
                     self.trade_logger.log_orderbook_snapshot(
                         tick_id=tick_id,
                         level=i + 1,
-                        bid_price=float(snap_bids[i]["price"]) if i < len(snap_bids) else 0.0,
-                        bid_size=float(snap_bids[i]["size"]) if i < len(snap_bids) else 0.0,
-                        ask_price=float(snap_asks[i]["price"]) if i < len(snap_asks) else 0.0,
-                        ask_size=float(snap_asks[i]["size"]) if i < len(snap_asks) else 0.0,
+                        bid_price=float(snap_bids[i]["price"])
+                        if i < len(snap_bids)
+                        else 0.0,
+                        bid_size=float(snap_bids[i]["size"])
+                        if i < len(snap_bids)
+                        else 0.0,
+                        ask_price=float(snap_asks[i]["price"])
+                        if i < len(snap_asks)
+                        else 0.0,
+                        ask_size=float(snap_asks[i]["size"])
+                        if i < len(snap_asks)
+                        else 0.0,
                     )
             except Exception:
-                pass  # Fire-and-forget
+                logger.debug("Orderbook snapshot logging failed", exc_info=True)
 
     def _handle_price_change(self, data: dict[str, Any]) -> None:
         changes = data.get("price_changes", [])
@@ -626,11 +668,14 @@ class PolymarketFeed:
             try:
                 cb("price_change", data)
             except Exception:
-                logger.exception("Error in on_price_update callback")
+                self._callback_errors += 1
+                logger.exception(
+                    "Error in on_price_update callback [price_change] (total: %d)",
+                    self._callback_errors,
+                )
+
     def _handle_last_trade(self, data: dict[str, Any]) -> None:
         with self._lock:
             self._last_trade_price = safe_float(data.get("price"))
             self._last_trade_side = data.get("side", "")
             self._last_trade_size = safe_float(data.get("size"))
-
-

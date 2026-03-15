@@ -34,6 +34,7 @@ class BinanceFeed(BaseFeed):
         self._lock = threading.Lock()
         self._twm: Optional[ThreadedWebsocketManager] = None
         self._console = BotConsole()
+        self._callback_errors: int = 0
 
     def start(self) -> None:
         """Pre-load historical candles then start WebSocket stream."""
@@ -74,6 +75,7 @@ class BinanceFeed(BaseFeed):
             if self._candles:
                 return self._candles[-1].close
             return 0.0
+
     def get_history(self, count: int = 100) -> list[CandleData]:
         """Get the last N closed candles from the rolling buffer."""
         with self._lock:
@@ -164,4 +166,8 @@ class BinanceFeed(BaseFeed):
             try:
                 self.on_candle_close(candle)
             except Exception:
-                logger.exception("Error in on_candle_close callback")
+                self._callback_errors += 1
+                logger.exception(
+                    "Error in on_candle_close callback (total errors: %d)",
+                    self._callback_errors,
+                )
