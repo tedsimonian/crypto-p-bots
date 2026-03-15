@@ -1,6 +1,96 @@
 # CHANGELOG
 
 
+## v0.2.1 (2026-03-15)
+
+### Bug Fixes
+
+- **auth**: Use atomic temp+rename for credential cache writes
+  ([`cbd04af`](https://github.com/tedsimonian/crypto-p-bots/commit/cbd04af4a894fa1ab92959dac832128281c7fab0))
+
+Replace direct Path.write_text with tempfile.mkstemp + Path.replace pattern to prevent credential
+  cache corruption if the process crashes mid-write.
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+### Refactoring
+
+- **analysis**: Extract signal sub-steps and shared orderbook helpers
+  ([`634eb9e`](https://github.com/tedsimonian/crypto-p-bots/commit/634eb9ef507b201923b132f979a3895ae15e7a31))
+
+- Split SignalEngine.evaluate() (175 LOC) into 5 focused methods: _compute_weighted_score,
+  _compute_effective_threshold, _is_momentum_blocked, _decide_action, _build_decision - Remove dead
+  position_factor computation from evaluate() - Extract _parse_clob_levels() and
+  _spread_midpoint_imbalance() shared helpers in orderbook.py, eliminating duplicated
+  spread/midpoint/imbalance logic - Deduplicate snapshot_from_clob and snapshot_from_ws_book via
+  shared helpers
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+- **bot**: Extract market loop, trade guard, and take-profit sub-methods
+  ([`98570e4`](https://github.com/tedsimonian/crypto-p-bots/commit/98570e4af75f835dff0e5b4662d41a7f667f6d6a))
+
+- Split _run_market_loop (260→168 LOC) via _log_tick and _handle_loop_error - Split
+  _build_dashboard_state (302→109 LOC) via _build_analysis_entries, _append_risk_entries,
+  _get_btc_price_data, _get_trading_state - Split _check_take_profit (178 LOC) into
+  _evaluate_tp_for_position, _check_trailing_tp_pullback, _check_tp_levels - Split
+  _maybe_place_trade (170 LOC) via _trade_guards_pass - Replace silent except handlers with
+  logging.getLogger debug calls
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+- **config**: Extract validation helpers and CLI settings builder
+  ([`e8821cf`](https://github.com/tedsimonian/crypto-p-bots/commit/e8821cfded2da0ac73e983665ec4bddbb6bf551d))
+
+- Extract _require_percentage() and _require_positive() from validate_settings, reducing cyclomatic
+  complexity from 14 to 5 branches - Extract _build_settings() and _print_banner() from CLI start()
+  command
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+- **dashboard**: Split render methods and extract live data helpers
+  ([`62c4fa9`](https://github.com/tedsimonian/crypto-p-bots/commit/62c4fa98ad3bacb19889f75dadafcd78d6808436))
+
+- Split DynamicStatusLine.__rich_console__ (153→25 LOC) into 6 methods: _live_btc_data,
+  _live_token_prices, _render_status_row, _render_market_row, _render_signals_row,
+  _render_summary_row - Promote _SEP and _SIGNAL_LABELS to class-level constants
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+- **feeds**: Replace silent except handlers with debug logging and error counters
+  ([`69845d2`](https://github.com/tedsimonian/crypto-p-bots/commit/69845d2eb6f0dc7405ed4842e4fd054800832121))
+
+- Replace bare except:pass with logger.debug calls in WS close, ping, and snapshot handlers - Add
+  _callback_errors and _ws_errors counters to CryptoPriceFeed and PolymarketFeed - Include error
+  counts in log messages for observability of persistent failures - Add _callback_errors counter to
+  BinanceFeed.on_candle_close handler
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+- **polymarket**: Improve error logging and extract order retry logic
+  ([`e20a637`](https://github.com/tedsimonian/crypto-p-bots/commit/e20a637883bdf0bb9320070b7b253d119c434003))
+
+- Replace silent except handlers with logger.debug in markets.py, paper.py, trading.py - Extract
+  _handle_order_api_error from _post_fok_order (161→104 LOC), consolidating duplicate non-retryable
+  error checks - Add logging import to paper.py for fire-and-forget trade logger failures
+
+Ultraworked with [Sisyphus](https://github.com/code-yeongyu/oh-my-opencode)
+
+Co-authored-by: Sisyphus <clio-agent@sisyphuslabs.ai>
+
+
 ## v0.2.0 (2026-03-15)
 
 ### Bug Fixes
@@ -29,9 +119,6 @@ Sell orders changed from FOK to FAK for better partial fill behavior. TradeLogge
   PaperTradingEngine at init time for event capture.
 
 ### Chores
-
-- Add semantic-release config and update changelog for v0.2.0
-  ([`bec682f`](https://github.com/tedsimonian/crypto-p-bots/commit/bec682f52f68fdc4368904c57a337ab664299f36))
 
 - Bump version of crypto-p-bots to 0.1.1
   ([`9080f6e`](https://github.com/tedsimonian/crypto-p-bots/commit/9080f6ec5b5a1018d292a819bb91bd1de4a16e3a))
