@@ -122,36 +122,21 @@ class CommandInput:
 # ---------------------------------------------------------------------------
 
 _SETTABLE_FLAGS: dict[str, tuple[str, type, str]] = {
-    "amount": ("trade_amount", float, "Trade amount"),
     "risk": ("risk_pct", float, "Risk %"),
-    "risk-pct": ("risk_pct", float, "Risk %"),
-    "min-edge": ("min_edge", float, "Min edge"),
-    "edge": ("min_edge", float, "Min edge"),
+    "min-position": ("trade_amount", float, "Min position"),
+    "min-pos": ("trade_amount", float, "Min position"),
     "max-position": ("max_position_per_market", float, "Max position"),
     "max-pos": ("max_position_per_market", float, "Max position"),
-    "stop-loss": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
-    "stop-win": ("trailing_stop_win_pct", float, "Trailing stop win %"),
-    "per-position-stop": ("per_position_stop_loss_pct", float, "Per-position stop %"),
-    "pp-stop": ("per_position_stop_loss_pct", float, "Per-position stop %"),
-    "poll": ("poll_interval", float, "Poll interval"),
-    "poll-interval": ("poll_interval", float, "Poll interval"),
-    "min-balance": ("min_balance", float, "Min balance (flat)"),
-    "min-balance-pct": ("min_balance_pct", float, "Min balance %"),
-    "max-failures": ("max_order_failures", int, "Max order failures"),
-    "reinvest": ("profit_reinvest_pct", float, "Reinvest %"),
-    "hold-exit-loss": ("hold_exit_loss_pct", float, "HOLD exit loss %"),
-    "hold-exit-time": ("hold_exit_time_threshold", int, "HOLD exit time (seconds)"),
+    "min-balance": ("min_balance_pct", float, "Min balance %"),
     "take-profit": ("take_profit_pct", float, "Take profit %"),
     "tp": ("take_profit_pct", float, "Take profit %"),
-    "take-profit-ceiling": ("take_profit_price_ceiling", float, "TP price ceiling"),
-    "tp-ceiling": ("take_profit_price_ceiling", float, "TP price ceiling"),
-    "take-profit-final": ("take_profit_pct_final", float, "TP level 2 %"),
-    "tp-final": ("take_profit_pct_final", float, "TP level 2 %"),
-    "take-profit-partial": ("take_profit_partial_pct", float, "TP partial sell %"),
-    "tp-partial": ("take_profit_partial_pct", float, "TP partial sell %"),
-    "trailing-take-profit": ("trailing_take_profit_pct", float, "Trailing TP %"),
     "trailing-tp": ("trailing_take_profit_pct", float, "Trailing TP %"),
-    "tp-cooldown": ("tp_cooldown_seconds", float, "TP cooldown (seconds)"),
+    "stop-loss": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
+    "sl": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
+    "trailing-sl": ("trailing_stop_loss_pct", float, "Trailing stop loss %"),
+    "edge": ("min_edge", float, "Min edge"),
+    "min-edge": ("min_edge", float, "Min edge"),
+    "poll": ("poll_interval", float, "Poll interval"),
 }
 
 # Settings attributes that accept None (Optional fields).
@@ -160,14 +145,8 @@ _SETTABLE_FLAGS: dict[str, tuple[str, type, str]] = {
 _NULLABLE_ATTRS: set[str] = {
     "risk_pct",
     "trailing_stop_loss_pct",
-    "trailing_stop_win_pct",
-    "per_position_stop_loss_pct",
-    "hard_loss_limit_pct",
-    "hard_loss_limit_usd",
-    "min_balance",
     "min_balance_pct",
     "take_profit_pct",
-    "take_profit_pct_final",
     "trailing_take_profit_pct",
 }
 
@@ -305,7 +284,7 @@ class CommandExecutor:
         attr, typ, label = _SETTABLE_FLAGS[flag]
         try:
             # Support "off" / "none" to disable optional float settings.
-            # Non-nullable settings (poll, amount, max-failures, etc.) reject None
+            # Non-nullable settings (poll, trade_amount, etc.) reject None
             # to prevent TypeError crashes in the bot loop.
             if raw_value.lower() in ("off", "none", "disable"):
                 if attr not in _NULLABLE_ATTRS:
@@ -334,37 +313,23 @@ class CommandExecutor:
     def _cmd_status(self) -> None:
         s = self.settings
         lines = [
-            f"Risk: {s.risk_pct}%/trade"
-            if s.risk_pct
-            else f"Amount: ${s.trade_amount:.2f}",
-            f"Min edge: {s.min_edge:.2%}",
+            f"Risk: {s.risk_pct}%/trade" if s.risk_pct else "Risk: OFF (fixed amount)",
+            f"Min position: ${s.trade_amount:.2f}",
             f"Max position: ${s.max_position_per_market:.2f}",
-            f"Stop loss: {s.trailing_stop_loss_pct}%"
-            if s.trailing_stop_loss_pct
-            else "Stop loss: OFF",
-            f"Stop win: {s.trailing_stop_win_pct}%"
-            if s.trailing_stop_win_pct
-            else "Stop win: OFF",
-            f"Per-position stop: {s.per_position_stop_loss_pct}%"
-            if s.per_position_stop_loss_pct
-            else "Per-position stop: OFF",
-            f"HOLD exit loss: {s.hold_exit_loss_pct:.1f}%",
-            f"HOLD exit time: {s.hold_exit_time_threshold}s",
-            f"Poll: {s.poll_interval:.1f}s",
-            f"Max failures: {s.max_order_failures}",
-            f"Reinvest: {s.profit_reinvest_pct:.0f}%",
+            f"Min balance: {s.min_balance_pct}% of peak"
+            if s.min_balance_pct
+            else "Min balance: OFF",
             f"Take profit: {s.take_profit_pct}%"
             if s.take_profit_pct
             else "Take profit: OFF",
-            f"TP level 2: {s.take_profit_pct_final}%"
-            if s.take_profit_pct_final
-            else "TP level 2: OFF",
-            f"TP partial: {s.take_profit_partial_pct:.0f}%",
-            f"TP ceiling: {s.take_profit_price_ceiling:.2f}",
             f"Trailing TP: {s.trailing_take_profit_pct}%"
             if s.trailing_take_profit_pct
             else "Trailing TP: OFF",
-            f"TP cooldown: {s.tp_cooldown_seconds:.0f}s",
+            f"Stop loss: {s.trailing_stop_loss_pct}% trailing"
+            if s.trailing_stop_loss_pct
+            else "Stop loss: OFF",
+            f"Min edge: {s.min_edge:.2%}",
+            f"Poll: {s.poll_interval:.1f}s",
         ]
         for line in lines:
             self.console.info(line)

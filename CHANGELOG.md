@@ -1,6 +1,78 @@
 # CHANGELOG
 
 
+## v0.2.0 (2026-03-15)
+
+### Breaking Changes
+
+- **cli**: Consolidate 25 CLI flags down to 10
+
+  The CLI was a wall of options that required deep domain knowledge to use.
+  Simplified to 10 flags across 4 panels (General, Position Sizing, Take Profit,
+  Stop Loss) with intuitive short flags and no case-sensitive pairs.
+
+  **New CLI flags:**
+
+  | Flag | Short | Default | Description |
+  |---|---|---|---|
+  | `--paper` | `-p` | off | Paper trading mode |
+  | `--verbose` | `-v` | off | Debug output |
+  | `--risk` | `-r` | 2.0 | Risk % per trade |
+  | `--min-position` | `-m` | 1.0 | Position floor ($) |
+  | `--max-position` | `-M` | 100.0 | Position cap ($) |
+  | `--min-balance` | `-b` | 50.0 | Balance floor (% of peak) |
+  | `--take-profit` | `-t` | off | Enable trailing TP |
+  | `--trailing-tp` | | 5.0 | TP pullback % |
+  | `--stop-loss` | `-s` | off | Enable trailing SL |
+  | `--trailing-sl` | | 5.0 | SL pullback % |
+
+  **Removed flags** (15): `--amount`, `--risk-pct`, `--reinvest-pct`, `--min-edge`,
+  `--trailing-stop-loss`, `--trailing-stop-win`, `--per-position-stop`,
+  `--hard-loss-pct`, `--hard-loss-usd`, `--min-balance-pct`, `--max-order-failures`,
+  `--hold-exit-loss`, `--hold-exit-time`, `--take-profit-ceiling`,
+  `--take-profit-final`, `--take-profit-partial`, `--trailing-take-profit`,
+  `--tp-cooldown`, `--poll-interval`.
+
+  **Renamed**: `--amount` → `--min-position`, `--risk-pct` → `--risk`.
+
+  **Behavioral changes**:
+  - `--take-profit` and `--stop-loss` are now boolean toggles (were percentages).
+  - Risk-based sizing is always active (was optional). `--risk 2` is the default.
+  - `--min-balance` now defaults to 50% of peak (was disabled).
+
+- **config**: Remove `envvar=` bindings from all CLI flags
+
+  CLI flags are now CLI-only. Previously they could be set via environment
+  variables (e.g. `PAPER_MODE=true`). This dual-path caused confusion about
+  which source took precedence. Now the boundary is clean: CLI flags for
+  runtime, `.env` for infrastructure and tuning.
+
+- **config**: Remove 13 environment variables
+
+  These settings are now frozen at their internal defaults and cannot be
+  configured. The bot logic still uses them, but they are no longer
+  user-facing.
+
+  Removed: `PROFIT_REINVEST_PCT`, `PER_POSITION_STOP_LOSS_PCT`,
+  `TRAILING_STOP_WIN_PCT`, `HARD_LOSS_LIMIT_PCT`, `HARD_LOSS_LIMIT_USD`,
+  `MIN_BALANCE`, `HOLD_EXIT_LOSS_PCT`, `HOLD_EXIT_TIME_THRESHOLD`,
+  `TAKE_PROFIT_PCT`, `TAKE_PROFIT_PCT_FINAL`, `TAKE_PROFIT_PARTIAL_PCT`,
+  `TAKE_PROFIT_PRICE_CEILING`, `TP_COOLDOWN_SECONDS`.
+
+  Also removed CLI-mapped env vars: `PAPER_MODE`, `VERBOSE`, `RISK_PCT`,
+  `MIN_POSITION`, `MAX_POSITION`, `MIN_BALANCE_PCT`, `TAKE_PROFIT`,
+  `TRAILING_TAKE_PROFIT_PCT`, `STOP_LOSS`, `TRAILING_STOP_LOSS_PCT`.
+
+### Features
+
+- **config**: Make previously hardcoded strategy parameters env-configurable
+
+  10 internal settings that were compile-time constants can now be tuned via
+  environment variables: `VOL_REGIME_LOOKBACK_SECONDS`, `VOL_HIGH_THRESHOLD`,
+  `VOL_LOW_THRESHOLD`, `DAMPENING_RSI_DISTANCE_BASE`, `DAMPENING_RSI_DISTANCE_MAX`,
+  `MOMENTUM_GATE_BASE`, `PAPER_FAILURE_RATE`, `PAPER_LATENCY_MIN_MS`,
+  `PAPER_LATENCY_MAX_MS`, `PAPER_FEE_PCT`.
+
 ## v0.1.1 (2026-03-06)
 
 ### Bug Fixes

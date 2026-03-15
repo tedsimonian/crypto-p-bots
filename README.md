@@ -24,22 +24,6 @@ Paper trading requires no credentials. Set `PAPER_MODE=true`.
 
 For live trading, set `PRIVATE_KEY` to your 64-character hex key without the `0x` prefix, set `FUNDER_ADDRESS` to your proxy wallet address, and set `PAPER_MODE=false`.
 
-Environment variables from `.env.example`:
-
-- `PRIVATE_KEY`: Ethereum private key. Required for live trading.
-- `FUNDER_ADDRESS`: Polymarket proxy wallet address. Required for live trading.
-- `PAPER_MODE`: Enable paper trading mode. Default: `true`.
-- `TRADE_AMOUNT`: USDC amount per trade. Default: `5.0`.
-- `MIN_EDGE`: Minimum edge threshold as a decimal. Default: `0.10`.
-- `POLL_INTERVAL`: Seconds between market and price checks. Default: `10.0`.
-- `HEARTBEAT_INTERVAL`: Seconds between heartbeats for live connections. Default: `5.0`.
-- `MAX_POSITION_PER_MARKET`: Maximum USDC exposure per market. Default: `50.0`.
-- `CLOB_HOST`: Polymarket CLOB API host. Default: `https://clob.polymarket.com`.
-- `GAMMA_HOST`: Polymarket Gamma API host. Default: `https://gamma-api.polymarket.com`.
-- `CHAIN_ID`: Blockchain chain ID. Default: `137`.
-- `SIGNATURE_TYPE`: Authentication signature type. Default: `2`.
-- `VERBOSE`: Enable detailed debug logging. Default: `false`.
-
 ## Usage - CLI
 
 The entry point is `crypto-bot start btc-5min`.
@@ -48,41 +32,34 @@ The entry point is `crypto-bot start btc-5min`.
 # Paper trading (safe, no real money)
 uv run crypto-bot start btc-5min --paper
 
-# Paper trading with custom sizing
-uv run crypto-bot start btc-5min --paper --amount 10 --max-position 50
+# Paper trading with custom risk
+uv run crypto-bot start btc-5min --paper --risk 5 --max-position 50
 
-# Live trading (REAL MONEY - requires credentials in .env)
-uv run crypto-bot start btc-5min --amount 5 --max-position 25
+# Live trading with take-profit and stop-loss enabled
+uv run crypto-bot start btc-5min --take-profit --stop-loss
+
+# Live trading with custom trailing percentages
+uv run crypto-bot start btc-5min -t --trailing-tp 3 -s --trailing-sl 8
 ```
 
 ### CLI Flags
 
-| Flag | Short | Description |
-| :--- | :--- | :--- |
-| **General** | | |
-| `--paper` | `-p` | Simulate trades without real money |
-| `--verbose` | `-v` | Show detailed debug output |
-| **Trade Sizing** | | |
-| `--amount` | `-a` | Fixed USD per trade (default: 1.0). Ignored when --risk-pct is set |
-| `--max-position` | `-m` | Max total exposure per market (default: 5.0) |
-| `--risk-pct` | `-x` | Risk X% of account balance per trade. Overrides --amount |
-| `--reinvest-pct` | `-r` | % of net profits to reinvest above max position cap (default: 70) |
-| `--min-edge` | `-e` | Minimum edge to trade (default: 0.10 = 10%) |
-| **Risk Management** | | |
-| `--trailing-stop-loss` | `-l` | Sell all if position value drops X% from peak |
-| `--trailing-stop-win` | `-w` | Sell if profit pulls back X% of cost from peak |
-| `--hard-loss-pct` | `-L` | Shut down after losing X% of starting capital |
-| `--hard-loss-usd` | `-U` | Shut down after losing $X total |
-| `--min-balance` | `-b` | Shut down if balance falls to $X |
-| `--min-balance-pct` | `-B` | Shut down if balance falls to X% of peak (high-water mark) |
-| `--max-order-failures` | `-F` | Skip market after N consecutive failed orders (default: 5) |
-| **Take Profit** | | |
-| `--take-profit` | `-t` | Sell position when profit exceeds X% (level 1). Halved in last 150s |
-| `--take-profit-ceiling` | | Force sell when token price reaches this level (default: 0.85) |
-| `--take-profit-final` | | Level 2 threshold: sell remaining position at X% profit. Must be > --take-profit |
-| `--take-profit-partial` | | % of position to sell at level 1 when level 2 is set (default: 50) |
-| `--trailing-take-profit` | | At the final TP level, trail peak profit and sell on X% pullback |
-| `--tp-cooldown` | | Seconds to wait before re-entering the same direction after a take-profit exit (default: 0) |
+| Flag | Short | Default | Description |
+| :--- | :--- | :--- | :--- |
+| **General** | | | |
+| `--paper` | `-p` | off (live) | Simulate trades without real money |
+| `--verbose` | `-v` | off | Show detailed debug output |
+| **Position Sizing** | | | |
+| `--risk` | `-r` | `2.0` | Risk this % of account balance per trade |
+| `--min-position` | `-m` | `1.0` | Minimum USD per trade (position floor) |
+| `--max-position` | `-M` | `100.0` | Maximum total exposure per market |
+| `--min-balance` | `-b` | `50.0` | Shut down if balance drops below this % of peak |
+| **Take Profit** | | | |
+| `--take-profit` | `-t` | off | Enable trailing take-profit |
+| `--trailing-tp` | | `5.0` | Trailing TP pullback % from peak (when TP is on) |
+| **Stop Loss** | | | |
+| `--stop-loss` | `-s` | off | Enable trailing stop-loss |
+| `--trailing-sl` | | `5.0` | Trailing SL % from peak (when SL is on) |
 
 ## Interactive Commands
 
@@ -91,11 +68,11 @@ Type these commands while the dashboard is active:
 - `help`: Show available commands.
 - `close <id>`: Close position by ID shown in the Positions table.
 - `close all`: Close all open positions.
-- `set <flag> <value>`: Change a setting live. Examples: `set amount 10`, `set risk 3`, `set stop-loss 15`, `set stop-loss off`, `set tp 10`, `set tp off`.
+- `set <flag> <value>`: Change a setting live. Examples: `set risk 5`, `set tp 10`, `set tp off`, `set sl 8`, `set sl off`.
 - `shutdown`: Close all positions and stop the bot.
 - `status`: Show current settings summary.
 
-Settable flags include: `amount`, `risk`, `risk-pct`, `min-edge`, `edge`, `max-position`, `max-pos`, `stop-loss`, `stop-win`, `poll`, `min-balance`, `min-balance-pct`, `max-failures`, `reinvest`, `take-profit` (or `tp`), `take-profit-ceiling` (or `tp-ceiling`), `take-profit-final` (or `tp-final`), `take-profit-partial` (or `tp-partial`), `trailing-take-profit` (or `trailing-tp`), and `tp-cooldown`.
+Settable flags: `risk`, `min-position` (or `min-pos`), `max-position` (or `max-pos`), `min-balance`, `take-profit` (or `tp`), `trailing-tp`, `stop-loss` (or `sl`), `trailing-sl`, `edge` (or `min-edge`), `poll`, `stop-win`, `per-position-stop` (or `pp-stop`), `reinvest`, `tp-ceiling`, `tp-cooldown`.
 
 ## Dashboard Layout
 
@@ -150,50 +127,60 @@ src/crypto_bots/
 3. It waits for the trading window to open.
 4. Each tick: fetches the orderbook, builds indicators, evaluates signals, and applies signal confirmation (2-tick debounce).
 5. Trades are placed based on signal strength with variable position sizing.
-6. Risk is managed via trailing stops, per-position stops, multi-level take-profit with optional trailing, HOLD exits, and exit-window mode.
+6. Risk is managed via trailing stops, per-position stops, take-profit with optional trailing, HOLD exits, and exit-window mode.
 7. When the market closes, positions are resolved, PnL is tracked, and the bot rotates to the next market.
 
 ### Take-Profit System
 
-The take-profit system supports two levels with optional trailing:
+The take-profit system uses trailing mode when enabled via `--take-profit`:
 
-- **Level 1**: When profit exceeds `--take-profit`, the bot sells `--take-profit-partial`% of the position (default 50%). If no level 2 is set, it sells 100%.
-- **Level 2**: When profit exceeds `--take-profit-final`, the bot sells the remaining position.
-- **Trailing mode**: When `--trailing-take-profit` is set, the final level (level 1 if single-level, level 2 if multi-level) does not sell immediately. Instead, the bot tracks peak profit and sells when profit drops the specified percentage points from peak. For example, `--take-profit 10 --trailing-take-profit 3` triggers at 10% profit, and if profit peaks at 15%, the bot sells at 12%.
-- **Time adjustment**: In the last 150 seconds of a market window, all profit thresholds are halved to lock in smaller gains before the window closes.
-- **Re-entry cooldown**: When `--tp-cooldown` is set, the bot waits the specified number of seconds before re-entering the same direction after a take-profit exit. This prevents the pattern of taking profit then immediately re-buying at a worse price. For example, `--tp-cooldown 30` adds a 30-second pause before re-entering UP after selling UP for profit. Adjustable live via `set tp-cooldown 30`.
+- **Trailing mode**: The bot tracks peak profit and sells when profit drops `--trailing-tp`% from the peak. For example, with `--trailing-tp 5`, if profit peaks at 15%, the bot sells when profit falls to 10%.
+- **Threshold**: A built-in 15% profit threshold must be reached before trailing begins.
+- **Time adjustment**: In the last 150 seconds of a market window, profit thresholds are halved to lock in smaller gains before the window closes.
 
-## Environment Variables Table
+## Environment Variables
+
+### Credentials
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PRIVATE_KEY` | | Ethereum private key (hex, 64 chars). Required for live trading. |
 | `FUNDER_ADDRESS` | | Polymarket proxy wallet address. Required for live trading. |
-| `PAPER_MODE` | `true` | Enable paper trading mode. |
-| `TRADE_AMOUNT` | `5.0` | Fixed USD amount per trade. |
+
+### Env-Only Settings
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `POLL_INTERVAL` | `10.0` | Seconds between market checks. |
 | `MIN_EDGE` | `0.10` | Minimum edge threshold (0.10 = 10%). |
-| `POLL_INTERVAL` | `10.0` | Polling interval in seconds. |
+| `MAX_ORDER_FAILURES` | `5` | Skip market after N failed orders. |
+
+### Strategy Tuning (env-only)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VOL_REGIME_LOOKBACK_SECONDS` | `120.0` | Volatility regime lookback window. |
+| `VOL_HIGH_THRESHOLD` | `0.003` | High volatility threshold. |
+| `VOL_LOW_THRESHOLD` | `0.001` | Low volatility threshold. |
+| `DAMPENING_RSI_DISTANCE_BASE` | `20.0` | RSI dampening base. |
+| `DAMPENING_RSI_DISTANCE_MAX` | `40.0` | RSI dampening max. |
+| `MOMENTUM_GATE_BASE` | `0.10` | Momentum gate base threshold. |
+
+### Paper Trading Simulation (env-only)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PAPER_FAILURE_RATE` | `0.10` | Simulated order failure rate. |
+| `PAPER_LATENCY_MIN_MS` | `200` | Simulated min order latency (ms). |
+| `PAPER_LATENCY_MAX_MS` | `500` | Simulated max order latency (ms). |
+| `PAPER_FEE_PCT` | `1.5` | Simulated trading fee %. |
+
+### Infrastructure (env-only)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
 | `HEARTBEAT_INTERVAL` | `5.0` | Heartbeat interval in seconds. |
-| `MAX_POSITION_PER_MARKET` | `50.0` | Max total exposure per market in USD. |
 | `CLOB_HOST` | `https://clob.polymarket.com` | Polymarket CLOB API host. |
 | `GAMMA_HOST` | `https://gamma-api.polymarket.com` | Polymarket Gamma API host. |
 | `CHAIN_ID` | `137` | Blockchain chain ID (Polygon). |
 | `SIGNATURE_TYPE` | `2` | Signature type (2 = GNOSIS_SAFE). |
-| `VERBOSE` | `false` | Enable verbose logging. |
-| `TRAILING_STOP_LOSS_PCT` | | Sell all if position value drops X% from peak. |
-| `TRAILING_STOP_WIN_PCT` | | Sell if profit pulls back X% of cost from peak. |
-| `HARD_LOSS_LIMIT_PCT` | | Shut down after losing X% of starting capital. |
-| `HARD_LOSS_LIMIT_USD` | | Shut down after losing $X total. |
-| `RISK_PCT` | | Risk X% of account balance per trade. |
-| `MIN_BALANCE` | | Shut down if balance falls to $X. |
-| `MIN_BALANCE_PCT` | | Shut down if balance falls to X% of peak. |
-| `MAX_ORDER_FAILURES` | `5` | Skip market after N consecutive failed orders. |
-| `PER_POSITION_STOP_LOSS_PCT` | | Sell position if it loses X% from entry. |
-| `HOLD_EXIT_LOSS_PCT` | `5.0` | Exit loss threshold for HOLD signals. |
-| `HOLD_EXIT_TIME_THRESHOLD` | `120` | Exit time threshold (seconds) for HOLD signals. |
-| `TAKE_PROFIT_PCT` | | Level 1 profit percentage to trigger exit. |
-| `TAKE_PROFIT_PCT_FINAL` | | Level 2 profit percentage (must be > TAKE_PROFIT_PCT). |
-| `TAKE_PROFIT_PARTIAL_PCT` | `50.0` | % of position to sell at level 1 when level 2 is set. |
-| `TAKE_PROFIT_PRICE_CEILING` | `0.85` | Token price ceiling to force full exit. |
-| `TRAILING_TAKE_PROFIT_PCT` | | Trail peak profit at final level; sell on X% pullback. |
-| `TP_COOLDOWN_SECONDS` | `0` | Seconds to wait before re-entering same direction after take-profit. |
