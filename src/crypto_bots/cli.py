@@ -22,6 +22,17 @@ def start(
         ..., help="Bot type to run. Currently supported: 'btc-5min'"
     ),
     # ── General ──────────────────────────────────────────────────────
+    strategy: str = typer.Option(
+        "signal",
+        "--strategy",
+        "-S",
+        help=(
+            "Trading strategy. "
+            "'signal' = directional signal engine, "
+            "'scalper' = high-frequency small-TP scalping."
+        ),
+        rich_help_panel="General",
+    ),
     paper: bool = typer.Option(
         False,
         "--paper",
@@ -127,7 +138,14 @@ def start(
         )
         raise typer.Exit(code=1)
 
+    if strategy not in ("signal", "scalper"):
+        BotConsole().error(
+            f"Unsupported strategy '{strategy}'. Use 'signal' or 'scalper'."
+        )
+        raise typer.Exit(code=1)
+
     settings = _build_settings(
+        strategy,
         paper,
         verbose,
         risk,
@@ -169,6 +187,7 @@ def start(
 
 
 def _build_settings(
+    strategy: str,
     paper: bool,
     verbose: bool,
     risk: float,
@@ -181,6 +200,7 @@ def _build_settings(
     trailing_sl: float,
 ) -> Settings:
     kwargs = load_all_env_settings()
+    kwargs["strategy"] = strategy
     kwargs["paper_mode"] = paper
     kwargs["verbose"] = verbose
     kwargs["risk_pct"] = risk
@@ -197,23 +217,38 @@ def _build_settings(
 
 def _print_banner(bot: str, settings: Settings, console: BotConsole) -> None:
     mode = "PAPER" if settings.paper_mode else "LIVE"
-    tp_text = _take_profit_text(settings)
-    sl_text = (
-        f"{settings.trailing_stop_loss_pct:.1f}% trailing"
-        if settings.trailing_stop_loss_pct
-        else "OFF"
+    is_scalper = settings.strategy == "scalper"
+    strategy_label = (
+        "Scalper (high-freq small-TP)" if is_scalper else "Signal (directional)"
     )
-    banner_text = (
-        f"[bold cyan]Bot:[/bold cyan] {bot}\n"
-        f"[bold cyan]Mode:[/bold cyan] {mode}\n"
-        f"[bold cyan]Risk:[/bold cyan] {settings.risk_pct:.1f}% per trade\n"
-        f"[bold cyan]Position:[/bold cyan] {format_usd(settings.trade_amount)} — {format_usd(settings.max_position_per_market)}\n"
-        f"[bold cyan]Min Balance:[/bold cyan] {settings.min_balance_pct:.0f}% of peak\n"
-        f"[bold cyan]Take Profit:[/bold cyan] {tp_text}\n"
-        f"[bold cyan]Stop Loss:[/bold cyan] {sl_text}"
-    )
+
+    lines = [
+        f"[bold cyan]Bot:[/bold cyan] {bot}",
+        f"[bold cyan]Strategy:[/bold cyan] {strategy_label}",
+        f"[bold cyan]Mode:[/bold cyan] {mode}",
+        f"[bold cyan]Risk:[/bold cyan] {settings.risk_pct:.1f}% per trade",
+        f"[bold cyan]Position:[/bold cyan] {format_usd(settings.trade_amount)} — {format_usd(settings.max_position_per_market)}",
+        f"[bold cyan]Min Balance:[/bold cyan] {settings.min_balance_pct:.0f}% of peak",
+    ]
+
+    if is_scalper:
+        tp_pct = settings.trailing_take_profit_pct or 3.0
+        lines.append(f"[bold cyan]Scalp TP:[/bold cyan] {tp_pct:.1f}%")
+        lines.append("[bold cyan]Max Loss Cap:[/bold cyan] $15 per position")
+        lines.append("[bold cyan]Sides:[/bold cyan] Both UP + DOWN")
+    else:
+        lines.append(
+            f"[bold cyan]Take Profit:[/bold cyan] {_take_profit_text(settings)}"
+        )
+        sl_text = (
+            f"{settings.trailing_stop_loss_pct:.1f}% trailing"
+            if settings.trailing_stop_loss_pct
+            else "OFF"
+        )
+        lines.append(f"[bold cyan]Stop Loss:[/bold cyan] {sl_text}")
+
     console.console.print(
-        Panel(banner_text, title="[bold]Starting Bot[/bold]", expand=False)
+        Panel("\n".join(lines), title="[bold]Starting Bot[/bold]", expand=False)
     )
 
 

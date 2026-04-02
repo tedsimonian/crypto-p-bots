@@ -7,22 +7,23 @@ from ..core.models import Signal, StrategyDecision, VolatilityContext, Volatilit
 
 
 class SignalEngine:
-    """Value-first signal engine for 5-minute binary prediction markets.
+    """Flow-following signal engine for 5-minute binary prediction markets.
 
-    Primary strategy: buy cheap tokens (favorable risk/reward) rather than
-    chasing momentum.  Momentum serves as a confirmation gate, not a driver.
+    Primary strategy: follow orderbook flow and momentum rather than
+    contrarian value betting.  Value signal provides position sizing
+    guidance but minimal directional influence.
 
     Weight allocation:
-      - Value signal  (40%): buy whichever token is cheap
-      - Orderbook     (25%): market microstructure confirmation
-      - Momentum      (20%): confirmation / gate — don't fight strong trends
-      - Odds edge     (15%): our model probability vs market price
+      - Orderbook     (35%): follow market microstructure flow
+      - Momentum      (30%): follow BTC direction
+      - Odds edge     (20%): our model probability vs market price
+      - Value signal  (15%): cheap-token bias for sizing, not direction
     """
 
-    VALUE_WEIGHT: float = 0.40
-    ORDERBOOK_WEIGHT: float = 0.25
-    MOMENTUM_WEIGHT: float = 0.20
-    ODDS_WEIGHT: float = 0.15
+    VALUE_WEIGHT: float = 0.15
+    ORDERBOOK_WEIGHT: float = 0.35
+    MOMENTUM_WEIGHT: float = 0.30
+    ODDS_WEIGHT: float = 0.20
     DECISION_THRESHOLD: float = 0.20
 
     def __init__(self, console: BotConsole, min_edge: float = 0.10):
@@ -112,8 +113,8 @@ class SignalEngine:
     ) -> float:
         if vol_context and vol_context.regime == VolatilityRegime.HIGH:
             score = (
-                0.30 * value_signal
-                + 0.35 * orderbook_signal
+                0.10 * value_signal
+                + 0.40 * orderbook_signal
                 + self.MOMENTUM_WEIGHT * momentum_signal
                 + self.ODDS_WEIGHT * market_signal
             )
@@ -124,7 +125,24 @@ class SignalEngine:
                 + self.MOMENTUM_WEIGHT * momentum_signal
                 + self.ODDS_WEIGHT * market_signal
             )
+        score = self._dampen_extreme_confidence(score)
         return self._clamp(score)
+
+    @staticmethod
+    def _dampen_extreme_confidence(score: float) -> float:
+        """Compress scores beyond +/-0.25 — overly confident entries lose.
+
+        In efficient 5-min binary markets, when all signals align strongly
+        the price has already moved; the bot buys confirmation, not value.
+        Data: "strong" bucket (>=0.30) had 0% win rate over 164 trades.
+        """
+        _KNEE = 0.25
+        _DECAY = 0.30
+        if abs(score) <= _KNEE:
+            return score
+        sign = 1.0 if score > 0 else -1.0
+        excess = abs(score) - _KNEE
+        return sign * (_KNEE + excess * _DECAY)
 
     def _compute_effective_threshold(
         self, combined_score: float, up_price: float
@@ -171,9 +189,11 @@ class SignalEngine:
 
         if phase == "EXIT":
             return "HOLD", hold_edge
-        if phase == "WATCH" and cheap_price >= 0.30:
+        if phase == "WATCH":
             return "HOLD", hold_edge
-        if phase == "SCOUT" and cheap_price >= 0.40:
+        if phase == "SCOUT" and cheap_price >= 0.34:
+            return "HOLD", hold_edge
+        if phase == "ACTIVE" and cheap_price >= 0.36:
             return "HOLD", hold_edge
         if momentum_blocked:
             return "HOLD", hold_edge
@@ -461,13 +481,13 @@ class SignalEngine:
         """Determine the current entry phase based on time remaining.
 
         Returns (phase_name, description) where phase_name is one of:
-          WATCH  (300-240s): Observe only. Buy only deep value (< $0.30).
-          SCOUT  (240-180s): Buy if tokens < $0.40 and momentum stalling.
-          ACTIVE (180-90s):  Normal value-based trading.
-          EXIT   (90-0s):    No new entries. Manage existing positions.
+          WATCH  (300-240s): Observe only. No entries — market not settled.
+          SCOUT  (240-180s): Buy if tokens < $0.34 with confirmation.
+          ACTIVE (180-90s):  Normal value-based trading (< $0.36).
+          EXIT   (90-0s):    No new entries. Sell all positions.
         """
         if time_remaining_seconds >= 260:
-            return "WATCH", "Phase: WATCH (observing, deep-value only)"
+            return "WATCH", "Phase: WATCH (observing, no entries)"
         elif time_remaining_seconds >= 200:
             return "SCOUT", "Phase: SCOUT (value buys with confirmation)"
         elif time_remaining_seconds >= 90:

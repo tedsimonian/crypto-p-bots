@@ -346,7 +346,7 @@ class BotDashboard:
 
         status_h = 8
         data_h = 14
-        bottom_h = 20
+        bottom_h = 10
         command_h = 1
         fixed = status_h + data_h + bottom_h + command_h  # 51
 

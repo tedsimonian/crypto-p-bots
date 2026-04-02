@@ -47,6 +47,7 @@ class Settings:
     # ── CLI-settable parameters ──────────────────────────────────────
     paper_mode: bool = True
     verbose: bool = False
+    strategy: str = "signal"
 
     risk_pct: Optional[float] = 2.0
     trade_amount: float = 1.0

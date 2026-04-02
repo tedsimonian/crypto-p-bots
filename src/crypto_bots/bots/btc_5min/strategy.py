@@ -7,7 +7,7 @@ from crypto_bots.core.console import BotConsole
 from crypto_bots.core.models import StrategyDecision
 
 if TYPE_CHECKING:
-    from crypto_bots.core.models import VolatilityContext
+    from crypto_bots.core.models import Position, VolatilityContext
 
 
 class BTC5MinStrategy:
@@ -15,10 +15,10 @@ class BTC5MinStrategy:
         self,
         console: BotConsole,
         min_edge: float = 0.10,
-        value_weight: float = 0.40,
-        orderbook_weight: float = 0.25,
-        momentum_weight: float = 0.20,
-        odds_weight: float = 0.15,
+        value_weight: float = 0.15,
+        orderbook_weight: float = 0.35,
+        momentum_weight: float = 0.30,
+        odds_weight: float = 0.20,
         decision_threshold: float = 0.20,
     ) -> None:
         self.signal_engine: SignalEngine = SignalEngine(
@@ -45,3 +45,14 @@ class BTC5MinStrategy:
             time_remaining_seconds=time_remaining_seconds,
             vol_context=vol_context,
         )
+
+    def manage_positions(
+        self,
+        positions: list[Position],
+        market_odds: dict[str, float],
+        time_remaining_seconds: int,
+    ) -> list:
+        return []
+
+    def reset_market(self) -> None:
+        pass

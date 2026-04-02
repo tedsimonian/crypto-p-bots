@@ -16,6 +16,7 @@ from crypto_bots.analysis.orderbook import (
 )
 from crypto_bots.bots.base import BaseBot
 from crypto_bots.bots.btc_5min.dashboard import BotDashboard
+from crypto_bots.bots.btc_5min.scalper import ScalperStrategy
 from crypto_bots.bots.btc_5min.strategy import BTC5MinStrategy
 from crypto_bots.core.models import (
     MarketInfo,
@@ -53,7 +54,8 @@ class BTC5MinBot(BaseBot):
         self.feed: BinanceFeed | None = None
         self.indicator_engine: IndicatorEngine | None = None
         self.orderbook_analyzer: OrderBookAnalyzer | None = None
-        self.strategy: BTC5MinStrategy | None = None
+        self.strategy: BTC5MinStrategy | ScalperStrategy | None = None
+        self._is_scalper: bool = settings.strategy == "scalper"
         self.dashboard: BotDashboard | None = None
         self.heartbeat: HeartbeatManager | None = None
         self.client: object | None = None
@@ -206,9 +208,13 @@ class BTC5MinBot(BaseBot):
         self.feed = BinanceFeed(symbol="BTCUSDT", interval="1m")
         self.indicator_engine = IndicatorEngine(console=self.console)
         self.orderbook_analyzer = OrderBookAnalyzer(console=self.console)
-        self.strategy = BTC5MinStrategy(
-            console=self.console, min_edge=self.settings.min_edge
-        )
+        if self.settings.strategy == "scalper":
+            tp_pct = self.settings.trailing_take_profit_pct or 3.0
+            self.strategy = ScalperStrategy(tp_pct=tp_pct)
+        else:
+            self.strategy = BTC5MinStrategy(
+                console=self.console, min_edge=self.settings.min_edge
+            )
         self.dashboard = BotDashboard(console=self.console)
 
         # Event-driven architecture: EventBus + feed callbacks
@@ -421,34 +427,10 @@ class BTC5MinBot(BaseBot):
 
                 self._log_tick(indicators, seconds_remaining)
 
-                # P4: Per-position stop loss (before trailing stops)
-                self._check_per_position_stops(self.current_market, live)
-
-                # Check trailing stops BEFORE placing new trades.
-                if self._check_trailing_stops(self.current_market):
-                    self._execute_trailing_stop_sell(self.current_market, live)
-                    continue
-
-                # P0: Direction switch (full exit via modified method)
-                self._maybe_switch_direction(
-                    self.current_market, self.last_decision, live
-                )
-
-                # P1: HOLD signal evaluates exits for losing positions
-                if self.last_decision.action == "HOLD":
-                    self._evaluate_hold_exits(self.current_market, live)
-
-                # Take profit on winning positions when risk/reward justifies it
-                self._check_take_profit(self.current_market, live)
-
-                # P3: Exit-only mode — sell losers when < 90s remaining
-                if seconds_remaining < 90:
-                    self._sell_exit_window_losers(self.current_market, live)
-
-                # P3: Only place new trades if not in exit-only mode
-                # (time-decay sizing handled inside _maybe_place_trade)
-                if seconds_remaining >= 90:
-                    self._maybe_place_trade(self.current_market, self.last_decision)
+                if self._is_scalper:
+                    self._run_scalper_tick(self.current_market, live, seconds_remaining)
+                else:
+                    self._run_signal_tick(self.current_market, live, seconds_remaining)
 
                 self._update_dashboard(live)
 
@@ -479,6 +461,167 @@ class BTC5MinBot(BaseBot):
             self._last_periodic_check = now
             # WS subscription health check
             self._ensure_ws_subscription()
+
+    # ------------------------------------------------------------------
+    # Per-tick strategy dispatchers
+    # ------------------------------------------------------------------
+
+    def _run_signal_tick(
+        self, market: MarketInfo, live: Live, seconds_remaining: int
+    ) -> None:
+        if self.last_decision is None:
+            return
+
+        if self.settings.stop_loss:
+            self._check_per_position_stops(market, live)
+
+        self._check_max_loss_cap(market, live)
+
+        if self._check_trailing_stops(market):
+            self._execute_trailing_stop_sell(market, live)
+            return
+
+        self._maybe_switch_direction(market, self.last_decision, live)
+
+        if self.last_decision.action == "HOLD":
+            self._evaluate_hold_exits(market, live)
+
+        self._check_take_profit(market, live)
+
+        if seconds_remaining < 90:
+            self._sell_exit_window_losers(market, live)
+
+        if seconds_remaining >= 90:
+            self._maybe_place_trade(market, self.last_decision)
+
+    def _run_scalper_tick(
+        self, market: MarketInfo, live: Live, seconds_remaining: int
+    ) -> None:
+        if self.last_decision is None:
+            return
+
+        positions = self._positions_for_market(market)
+
+        if isinstance(self.strategy, ScalperStrategy) and positions:
+            sell_actions = self.strategy.manage_positions(
+                positions, self.last_market_odds, seconds_remaining
+            )
+            for sa in sell_actions:
+                self._execute_scalp_sell(market, sa.direction, sa.reason, live)
+
+        if self.last_decision.action in ("BUY_UP", "BUY_DOWN"):
+            self._scalper_place_trade(market, self.last_decision)
+
+        self._update_dashboard(live)
+
+    def _execute_scalp_sell(
+        self,
+        market: MarketInfo,
+        direction: str,
+        reason: str,
+        live: Live,
+    ) -> None:
+        positions = self._positions_for_market(market)
+        targets = [p for p in positions if p.direction == direction]
+        for pos in targets:
+            cur = self.last_market_odds.get(
+                "up_probability" if direction == "UP" else "down_probability", 0.5
+            )
+            try:
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    self.execution_engine.sell_position(market, pos, cur)
+                    if self.trade_logger:
+                        pnl = (cur - pos.entry_price) * pos.size
+                        _snap = self._trade_snapshot()
+                        self.trade_logger.log_trade(
+                            action="SELL",
+                            direction=direction,
+                            shares=pos.size,
+                            price=cur,
+                            cost=pos.entry_price * pos.size,
+                            pnl=pnl,
+                            entry_price=pos.entry_price,
+                            balance_after=self.execution_engine.get_balance().usdc_balance,
+                            exit_reason=reason,
+                            btc_price=_snap["btc_price"],
+                            rsi=_snap["rsi"],
+                            signal_score=_snap["signal_score"],
+                            phase=_snap["phase"],
+                        )
+                elif isinstance(self.execution_engine, OrderManager):
+                    self.execution_engine.sell_position(pos)
+                    if self.trade_logger and self.execution_engine._trades:
+                        _lt = self.execution_engine._trades[-1]
+                        self._log_trade_event(
+                            action="SELL",
+                            direction=direction,
+                            shares=_lt.size,
+                            price=_lt.price,
+                            cost=pos.entry_price * _lt.size,
+                            pnl=(_lt.price - pos.entry_price) * _lt.size,
+                            entry_price=pos.entry_price,
+                            exit_reason=reason,
+                        )
+                if direction in self._market_buy_count:
+                    self._market_buy_count[direction] = max(
+                        0, self._market_buy_count[direction] - 1
+                    )
+                if isinstance(self.strategy, ScalperStrategy):
+                    self.strategy.record_sell(direction, pos.entry_price * pos.size)
+            except Exception as exc:
+                self.console.warning(f"Scalp sell failed: {exc}")
+
+        self._update_dashboard(live)
+
+    def _scalper_place_trade(
+        self, market: MarketInfo, decision: StrategyDecision
+    ) -> None:
+        if self.skip_current_market:
+            return
+
+        target_dir = "UP" if decision.action == "BUY_UP" else "DOWN"
+
+        if not self._balance_above_floor():
+            return
+
+        market_exposure = self._market_exposure(market)
+        effective_max = self._effective_max_position()
+        if market_exposure >= effective_max:
+            return
+
+        max_new_amount = effective_max - market_exposure
+        current_balance = self._get_current_balance()
+        if self.settings.risk_pct is not None and current_balance > 0:
+            base_amount = max(current_balance * self.settings.risk_pct / 100.0, 1.0)
+        else:
+            base_amount = self.settings.trade_amount
+
+        trade_amount = max(min(base_amount, max_new_amount), 1.0)
+
+        effective_floor = self._get_effective_min_balance()
+        if effective_floor is not None and current_balance > 0:
+            spendable = current_balance - effective_floor
+            if spendable <= 0:
+                return
+            trade_amount = min(trade_amount, spendable)
+
+        if trade_amount < 1.0:
+            return
+
+        try:
+            if decision.action == "BUY_UP":
+                self._place_buy_up(market, trade_amount)
+            elif decision.action == "BUY_DOWN":
+                self._place_buy_down(market, trade_amount)
+            self._last_order_time = time.monotonic()
+            self._market_buy_count[target_dir] = (
+                self._market_buy_count.get(target_dir, 0) + 1
+            )
+            if isinstance(self.strategy, ScalperStrategy):
+                self.strategy.record_buy(target_dir, trade_amount)
+        except Exception as exc:
+            self.order_failures_for_market += 1
+            self.console.warning(f"Scalp buy failed: {exc}")
 
     # ------------------------------------------------------------------
     # _run_market_loop helpers
@@ -779,6 +922,8 @@ class BTC5MinBot(BaseBot):
         self.skip_current_market = False
         self.order_failures_for_market = 0
         self._reset_trailing_stops()
+        if self.strategy is not None:
+            self.strategy.reset_market()
 
         # Use Polymarket's reference price (parsed from question text) as
         # the beat price.  Fall back to None so the inner loop can set it
@@ -1598,6 +1743,68 @@ class BTC5MinBot(BaseBot):
         self._update_dashboard(live)
 
     # ------------------------------------------------------------------
+    # Max-loss cap (absolute dollar limit per position)
+    # ------------------------------------------------------------------
+
+    _MAX_LOSS_CAP: float = 15.0
+
+    def _check_max_loss_cap(self, market: MarketInfo, live: Live) -> None:
+        positions = self._positions_for_market(market)
+        for pos in positions:
+            if pos.direction == "UP":
+                current_price = self.last_market_odds.get("up_probability", 0.5)
+            else:
+                current_price = self.last_market_odds.get("down_probability", 0.5)
+
+            unrealized_loss = (pos.entry_price - current_price) * pos.size
+            if unrealized_loss <= self._MAX_LOSS_CAP:
+                continue
+
+            self.console.warning(
+                f"Max-loss cap: {pos.direction} position lost "
+                f"${unrealized_loss:.2f} (cap ${self._MAX_LOSS_CAP:.0f}), selling"
+            )
+            try:
+                if isinstance(self.execution_engine, PaperTradingEngine):
+                    self.execution_engine.sell_position(market, pos, current_price)
+                    if self.trade_logger:
+                        pnl = (current_price - pos.entry_price) * pos.size
+                        _snap = self._trade_snapshot()
+                        self.trade_logger.log_trade(
+                            action="SELL",
+                            direction=pos.direction,
+                            shares=pos.size,
+                            price=current_price,
+                            cost=pos.entry_price * pos.size,
+                            pnl=pnl,
+                            entry_price=pos.entry_price,
+                            balance_after=self.execution_engine.get_balance().usdc_balance,
+                            exit_reason="max_loss_cap",
+                            btc_price=_snap["btc_price"],
+                            rsi=_snap["rsi"],
+                            signal_score=_snap["signal_score"],
+                            phase=_snap["phase"],
+                        )
+                elif isinstance(self.execution_engine, OrderManager):
+                    self.execution_engine.sell_position(pos)
+                    if self.trade_logger and self.execution_engine._trades:
+                        _lt = self.execution_engine._trades[-1]
+                        self._log_trade_event(
+                            action="SELL",
+                            direction=pos.direction,
+                            shares=_lt.size,
+                            price=_lt.price,
+                            cost=pos.entry_price * _lt.size,
+                            pnl=(_lt.price - pos.entry_price) * _lt.size,
+                            entry_price=pos.entry_price,
+                            exit_reason="max_loss_cap",
+                        )
+            except Exception as exc:
+                self.console.warning(f"Max-loss cap sell failed: {exc}")
+
+        self._update_dashboard(live)
+
+    # ------------------------------------------------------------------
     # Per-position stop loss (P4)
     # ------------------------------------------------------------------
 
@@ -1683,7 +1890,7 @@ class BTC5MinBot(BaseBot):
     def _check_take_profit(self, market: MarketInfo, live: Live) -> None:
         """Take-profit with optional trailing.
 
-        Sells when profit exceeds the 15% threshold (halved in last 150s).
+        Sells when profit exceeds the 8% threshold (halved in last 150s).
         When trailing_take_profit_pct is set, activates trailing mode
         instead of selling immediately — tracks peak profit and sells
         on pullback.
@@ -1695,7 +1902,7 @@ class BTC5MinBot(BaseBot):
         if not self.settings.take_profit:
             return
 
-        tp_pct = 15.0
+        tp_pct = 8.0
         ceiling = 0.85
         trailing_tp = self.settings.trailing_take_profit_pct
 
@@ -1940,11 +2147,11 @@ class BTC5MinBot(BaseBot):
             return
 
         seconds_remaining = self._seconds_remaining(market)
-        loss_threshold = 12.0 / 100.0
-        time_threshold = 120
+        loss_threshold = 20.0 / 100.0
+        time_threshold = 90
 
         for pos in positions:
-            if pos.entry_price < 0.30:
+            if pos.entry_price < 0.35:
                 continue
 
             if pos.direction == "UP":
@@ -1963,7 +2170,7 @@ class BTC5MinBot(BaseBot):
                 continue
 
             reason = (
-                f"loss {abs(pnl_pct):.1%} > 12.0%"
+                f"loss {abs(pnl_pct):.1%} > 20.0%"
                 if loss_exit
                 else f"{seconds_remaining}s remaining with {pnl_pct:+.1%} loss"
             )
@@ -2092,22 +2299,22 @@ class BTC5MinBot(BaseBot):
     # ------------------------------------------------------------------
 
     def _sell_exit_window_losers(self, market: MarketInfo, live: Live) -> None:
-        """Exit-only mode: sell any position currently at a loss (current < entry)."""
+        """Exit-only mode: sell ALL remaining positions before binary resolution.
+
+        Held-to-end trades have 0% win rate across 700+ trades — the bot
+        cannot predict 5-min BTC direction.  Exit everything and capture
+        whatever value remains rather than gambling on the binary outcome.
+        """
         positions = self._positions_for_market(market)
         for pos in positions:
-            if pos.entry_price < 0.30:
-                continue
-
             if pos.direction == "UP":
                 current_price = self.last_market_odds.get("up_probability", 0.5)
             else:
                 current_price = self.last_market_odds.get("down_probability", 0.5)
 
-            if pos.entry_price > 0 and current_price >= pos.entry_price:
-                continue  # profitable — let it ride to resolution
-
+            pnl_label = "profit" if current_price >= pos.entry_price else "loss"
             self.console.info(
-                f"Exit-window: selling losing {pos.direction} position "
+                f"Exit-window: selling {pos.direction} position at {pnl_label} "
                 f"(entry {pos.entry_price:.2f}, now {current_price:.2f})"
             )
             try:
@@ -2274,22 +2481,8 @@ class BTC5MinBot(BaseBot):
                             signal_score=_snap["signal_score"],
                             phase=_snap["phase"],
                         )
-                else:
-                    # No positions — still log the resolution event
-                    self.trade_logger.log_trade(
-                        action="SELL",
-                        direction=outcome.upper(),
-                        shares=0,
-                        price=1.0 if outcome == "Up" else 0.0,
-                        cost=0,
-                        pnl=pnl,
-                        balance_after=self.execution_engine.get_balance().usdc_balance,
-                        exit_reason="market_resolution",
-                        btc_price=_snap["btc_price"],
-                        rsi=_snap["rsi"],
-                        signal_score=_snap["signal_score"],
-                        phase=_snap["phase"],
-                    )
+                # No positions — skip logging phantom resolution trades
+                # (positions were already closed by TP/SL/trailing stop)
             if pnl >= 0:
                 self.console.profit(
                     f"Market resolved {outcome.upper()} — realized {pnl:.2f}"
